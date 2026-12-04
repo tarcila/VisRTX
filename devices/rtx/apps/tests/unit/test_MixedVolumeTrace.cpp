@@ -606,6 +606,24 @@ void run()
             "successive pixel samples must use different occurrence streams");
       }
     }
+    // The TF is constant in opacity. With the exact lower bound every real
+    // collision is a control flight; loosening only the upper bound can add
+    // residual nulls, but must not move that flight or its prefix.
+    p.originZ = 0;
+    p.segment = 0;
+    p.seed = 72;
+    auto setBounds = [&](float2 b) {
+      check(cudaMemcpy(vol.data.tf1d.opacityBounds, &b, sizeof(b),
+          cudaMemcpyHostToDevice));
+    };
+    setBounds({.75f, .75f});
+    const auto control = trace(5, 1);
+    require(control.kind == Volume, "expected a control collision");
+    setBounds({.75f, .9999f});
+    expect(trace(5, 1), control, "residual nulls must not move control");
+    expect(trace(std::nextafter(control.t, 5.f), 1), control, "control prefix");
+    expect(trace(std::nextafter(control.t, 0.f), 1), {}, "control suppression");
+    setBounds(bounds);
     p.quality = false;
     p.originZ = 0;
     std::cout << family.name

@@ -581,8 +581,7 @@ void Renderer::initOptixPipeline()
 
     for (size_t rayType = 0; rayType < hitgroupNames.size(); ++rayType) {
       const auto &names = hitgroupNames[rayType];
-      auto *row = m_hitgroupPGs.data()
-          + rayType * NUM_SBT_PRIMITIVE_INTERSECTOR_ENTRIES;
+      auto *row = m_hitgroupPGs.data() + hitgroupSbtRowOffset(rayType);
       auto makeGroup = [&](uint32_t slot,
                            OptixModule intersector,
                            const char *is,
@@ -626,6 +625,9 @@ void Renderer::initOptixPipeline()
           ah);
       makeGroup(SBT_CUSTOM_OFFSET, custom, "__intersection__geometry", ch, ah);
       if (names.sampleVolumeEvents) {
+        // Quality clips the camera ray before tracing. Legacy distance queries
+        // disabled any-hit: do not apply surface cut-plane culling to volumes
+        // on continuation segments.
         makeGroup(SBT_VOLUME_OFFSET,
             custom,
             "__intersection__qualityVolume",

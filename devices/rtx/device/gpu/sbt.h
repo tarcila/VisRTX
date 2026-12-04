@@ -48,6 +48,16 @@ enum : uint32_t
   NUM_SBT_PRIMITIVE_INTERSECTOR_ENTRIES
 };
 
+// Shared by the host record builder and the device trace. The instance's
+// primitive-class offset selects a record relative to this row base.
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr uint32_t hitgroupSbtRowOffset(uint32_t rayType)
+{
+  return rayType * NUM_SBT_PRIMITIVE_INTERSECTOR_ENTRIES;
+}
+
 // Must match the order in which the shaders are pushed to the SBT in
 // Renderer.cpp
 enum class SurfaceShaderEntryPoints

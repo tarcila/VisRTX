@@ -6,6 +6,7 @@
 #include "RendererFogSupport.h"
 
 #include <algorithm>
+#include <limits>
 
 namespace {
 using namespace visrtx::fogtest;
@@ -58,7 +59,8 @@ anari::Instance slab(anari::Device d,
   anari::setParameter(d, v, "color", id == 1 ? RED : BLUE);
   anari::setParameter(d, v, "id", id);
   if (profile != Profile::Constant) {
-    const float opacity[] = {0, profile == Profile::Ramp ? .8f : .5f};
+    const float opacity[] = {profile == Profile::Ramp ? .2f : 0.f,
+        profile == Profile::Ramp ? .8f : .5f};
     anari::setParameterArray1D(d, v, "opacity", opacity, 2);
   } else
     anari::setParameter(d, v, "opacity", id == 1 ? .5f : .75f);
@@ -100,8 +102,12 @@ anari::Surface layer(anari::Device d, bool mirror)
   return s;
 }
 
-Image render(
-    anari::Device d, anari::World w, float origin, UVec2 size, int depth = 1)
+Image render(anari::Device d,
+    anari::World w,
+    float origin,
+    UVec2 size,
+    int depth = 1,
+    Vec4 cutPlane = {})
 {
   auto c = anari::newObject<anari::Camera>(d, "orthographic");
   anari::setParameter(d, c, "position", Vec3{0, 0, origin});
@@ -113,6 +119,7 @@ Image render(
   anari::setParameter(d, r, "maxRayDepth", depth);
   anari::setParameter(d, r, "pixelSamples", 1);
   anari::setParameter(d, r, "denoise", false);
+  anari::setParameter(d, r, "cutPlane", cutPlane);
   anari::setParameter(d, r, "ambientRadiance", 0.f);
   anari::commitParameters(d, r);
   auto f = anari::newObject<anari::Frame>(d);
@@ -196,6 +203,21 @@ void run(anari::Device d)
     fraction(
         red / 100000., redSigma / (redSigma + blueSigma), "conditional red ID");
   }
+  // From the visible side the plane ends the camera segment at z=1.5;
+  // surviving rays report the camera far limit, not the cut depth.
+  const auto clipped = render(d, w, 0, DETECTOR, 1, {0, 0, -1, 1.5f});
+  size_t escapes = 0, badDepth = 0;
+  for (size_t i = 0; i < clipped.depth.size(); ++i) {
+    if (clipped.object[i] == ~0u) {
+      ++escapes;
+      badDepth += clipped.depth[i] != std::numeric_limits<float>::max();
+    } else
+      badDepth += !(clipped.depth[i] >= 1 && clipped.depth[i] <= 1.5f);
+  }
+  check(!badDepth, "cut-plane collision and miss depths");
+  fraction(double(escapes) / clipped.depth.size(), std::exp(-homogeneous(.5f)),
+      "camera exit at cut plane");
+
   // Same transformed slab, clipped first exactly on its face then inside.
   place(d, b, 1.25f, .5f);
   for (float origin : {1.f, 1.5f}) {
@@ -209,12 +231,12 @@ void run(anari::Device d)
           return redSigma * l + blueSigma * inner;
         });
   }
-  // A single macrocell spans the whole z ramp: local alpha=.8*z has an
-  // intentionally loose majorant. Integrate -log(1-.8*z) in closed form.
+  // Positive control plus varying residual in a single macrocell. Integrate
+  // sigma(z) = -log(.8-.6*z) along the slab.
   bind({a, ramp});
   survival("heterogeneous ramp", render(d, w, 0, DETECTOR), 1, 1, [&](float z) {
-    const double q = 1. - .8 * z;
-    return redSigma * z + z + q * std::log(q) / .8;
+    const double q = .8 - .6 * z;
+    return redSigma * z + z + (q * std::log(q) - .8 * std::log(.8)) / .6;
   });
 
   // Two bindings of the very same registry volume are distinct media. Each
@@ -284,6 +306,14 @@ void run(anari::Device d)
         .125,
         mirror ? "indirect from inside overlap to hidden proxy"
                : "coverage pass-through to visible proxy");
+    if (mirror) {
+      // Primary enters the visible half-space at z=1.25, reaches the mirror
+      // at 1.5 (.25 in medium). Legacy indirect volume rays are not clipped:
+      // all .5 back to the slab face at z=1 attenuate the hidden proxy.
+      fraction(green(render(d, w, 0, DETECTOR, 2, {0, 0, 1, -1.25f})) / vacuum,
+          std::exp(-homogeneous(.75f)),
+          "cut-plane camera entry and unclipped indirect volume");
+    }
   }
 }
 } // namespace

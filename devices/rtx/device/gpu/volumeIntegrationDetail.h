@@ -431,76 +431,62 @@ VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
       continue;
     }
 
-    // Closed-form control free-flight starting at trav.tEntry.
+    // Draw the control variate before any residual proposals. Both
+    // processes advance relative to the macrocell entry, so clipping tmax
+    // truncates the same sequence and small positive flights are preserved.
     const float cellLength = trav.tExit - trav.tEntry;
     const vec3 entry = objRay.org + objRay.dir * trav.tEntry;
-    const float t_control = σ_min > 0.f
-        ? sampleOpticalFlight(ss.rs) / σ_min
-        : std::numeric_limits<float>::infinity();
-    const float residualCutoff = fminf(t_control, cellLength);
-
-    if (σ_residual > 0.f && residualCutoff > 0.f) {
-      // Hoist the reciprocal out of the inner candidate loop — divisions
-      // by σ_residual are otherwise on the critical path for every
-      // candidate's t-advance and acceptance test.
-      const float invSigmaResidual = 1.0f / σ_residual;
-      ResidualFlight walk;
-      while (true) {
-        const auto step = walk.advance(residualCutoff, invSigmaResidual, ss.rs);
-        if (step == ResidualFlight::Invalid)
-          return stopSegment();
-        if (step == ResidualFlight::Exit)
-          break;
-
-        const float t = walk.t;
-        const vec3 p = entry + objRay.dir * t;
-        const float s = sampleValue(samplerState, field, p);
-        if (SkipMissingFieldSamples && glm::isnan(s))
-          continue;
-
-        typename Medium::Sample co;
-        if (!medium.classify(p, s, co))
-          return stopSegment();
-        const float σ_t_p = co.extinction;
-        // σ_t_p ≥ σ_min by construction; residual at p is σ_t_p - σ_min.
-        const float σ_r_p = fmaxf(0.f, σ_t_p - σ_min);
-        if (σ_r_p * invSigmaResidual > pcg_uniform(&ss.rs)) {
-          albedo = co.albedo;
-          extinction = σ_t_p;
-          didScatter = true;
-          if (accepted)
-            *accepted = {p, s};
-          scatterPos = p;
-          scatterT = trav.tEntry + t;
-          if (flightLength)
-            *flightLength = (trav.tEntry - objRay.t.lower) + t;
-          break;
+    const float invControl = σ_min > 0.f ? 1.f / σ_min : 0.f;
+    const float invResidual = σ_residual > 0.f ? 1.f / σ_residual : 0.f;
+    ResidualFlight control;
+    ResidualFlight residual;
+    auto controlStep = invControl > 0.f
+        ? control.advance(cellLength, invControl, ss.rs)
+        : ResidualFlight::Exit;
+    while (controlStep != ResidualFlight::Invalid) {
+      const float cutoff = controlStep == ResidualFlight::Candidate
+          ? control.t
+          : cellLength;
+      const auto residualStep = invResidual > 0.f
+          ? residual.advance(cutoff, invResidual, ss.rs)
+          : ResidualFlight::Exit;
+      if (residualStep == ResidualFlight::Invalid)
+        return stopSegment();
+      const bool fromControl = residualStep == ResidualFlight::Exit;
+      if (fromControl && controlStep == ResidualFlight::Exit)
+        break;
+      const float offset = fromControl ? control.t : residual.t;
+      const vec3 p = entry + objRay.dir * offset;
+      const float scalar = sampleValue(samplerState, field, p);
+      if (SkipMissingFieldSamples && glm::isnan(scalar)) {
+        if (fromControl) {
+          // Beyond a hole the residual clock is memoryless. Restart at
+          // the control proposal, not at the next cell.
+          residual = control;
+          controlStep = control.advance(cellLength, invControl, ss.rs);
         }
+        continue;
       }
+      typename Medium::Sample co;
+      if (!medium.classify(p, scalar, co))
+        return stopSegment();
+      if (!fromControl
+          && fmaxf(0.f, co.extinction - σ_min) * invResidual
+              <= pcg_uniform(&ss.rs))
+        continue;
+      albedo = co.albedo;
+      extinction = co.extinction;
+      didScatter = true;
+      if (accepted)
+        *accepted = {p, scalar};
+      scatterPos = p;
+      scatterT = trav.tEntry + offset;
+      if (flightLength)
+        *flightLength = (trav.tEntry - objRay.t.lower) + offset;
+      break;
     }
-
-    // If the residual walk didn't fire, accept the control flight if it
-    // landed inside the cell. Every control event is real (σ_min is a lower
-    // bound on σ_t).
-    if (!didScatter && t_control < cellLength) {
-      const vec3 p = entry + objRay.dir * t_control;
-      const float s = sampleValue(samplerState, field, p);
-      if (!SkipMissingFieldSamples || !glm::isnan(s)) {
-        typename Medium::Sample co;
-        if (!medium.classify(p, s, co))
-          return stopSegment();
-        const float σ_t_p = co.extinction;
-        albedo = co.albedo;
-        extinction = σ_t_p;
-        didScatter = true;
-        if (accepted)
-          *accepted = {p, s};
-        scatterPos = p;
-        scatterT = trav.tEntry + t_control;
-        if (flightLength)
-          *flightLength = (trav.tEntry - objRay.t.lower) + t_control;
-      }
-    }
+    if (controlStep == ResidualFlight::Invalid)
+      return stopSegment();
 
     if (didScatter)
       break;
