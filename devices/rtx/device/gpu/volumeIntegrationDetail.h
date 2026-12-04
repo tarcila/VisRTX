@@ -175,6 +175,35 @@ VISRTX_DEVICE vec3 computeWorldNormal(const State &samplerState,
   return worldNormal * (1.f / worldNormalLength);
 }
 
+// Point query used by the shared appearance lattice. Return straight source
+// color and extinction per world ray t; only the depth winner needs a normal.
+template <typename State>
+VISRTX_DEVICE vec4 appearanceSample(const State &state,
+    const SpatialFieldGPUData &field,
+    const VolumeHit &hit,
+    float t,
+    vec3 *normal)
+{
+  const vec3 p = hit.localRay.org + hit.localRay.dir * t;
+  const float value = sampleValue(state, field, p);
+  if (glm::isnan(value))
+    return vec4(0.f);
+  if (normal) {
+    const vec3 n =
+        computeWorldNormal(state, field, p, hit.instance->worldToObject);
+    // A valid density can still have an undefined finite-difference stencil
+    // at the edge of a hole. It contributes color, but not a normal.
+    *normal = isfinite(glm::dot(n, n)) ? n : vec3(0.f);
+  }
+  if (hit.volume->type == VolumeType::PRINCIPLED) {
+    const auto &p = hit.volume->data.principled;
+    return vec4(p.scattering, isfinite(value) ? fmaxf(0.f, value) * p.density : 0.f);
+  }
+  const vec4 rgba = classifySample(*hit.volume, value);
+  return vec4(vec3(rgba),
+      opacityToExtinction(rgba.w, hit.volume->data.tf1d.oneOverUnitDistance));
+}
+
 // ---------------------------------------------------------------------------
 // Woodcock-loop body templates. Each sampler family's per-variant callable
 // passes an already-inited state; the body calls the shared sampleValue /

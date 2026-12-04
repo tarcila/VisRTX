@@ -30,9 +30,8 @@
  */
 
 // OptiX direct-callable entry points for the structured rectilinear sampler.
-// Only the Woodcock-body callables are exposed via the SBT; value/normal/init
-// sampling stays inline (StructuredRectilinearSamplerInline.h) since the bodies
-// below resolve sampleValue/sampleNormal by ADL on the concrete state type.
+// Integration callables (including the overlap point query) resolve the
+// concrete field value and normal samplers inline.
 
 #include "StructuredRectilinearSamplerInline.h"
 #include "gpu/volumeIntegrationDetail.h"
@@ -43,6 +42,7 @@ VISRTX_CALLABLE float
 __direct_callable__sampleDistanceStructuredRectilinear(ScreenSample *ss,
     const VolumeHit *hit,
     vec3 *albedo,
+    float *extinction,
     bool *didScatter,
     vec3 *normal)
 {
@@ -56,6 +56,7 @@ __direct_callable__sampleDistanceStructuredRectilinear(ScreenSample *ss,
       samplerState,
       field,
       *albedo,
+      *extinction,
       *didScatter,
       normal);
 }
@@ -71,6 +72,18 @@ __direct_callable__ratioTrackTransmittanceStructuredRectilinear(
   initStructuredRectilinearSampler(samplerState, &field);
   detail::woodcockRatioTrackTransmittance(
       *ss, *hit, samplerState, field, *attenuation);
+}
+
+VISRTX_CALLABLE vec4 __direct_callable__appearanceSampleStructuredRectilinear(
+    const SpatialFieldGPUData *field,
+    const VolumeHit *hit,
+    float t,
+    vec3 *normal)
+{
+  SamplerStateBox<StructuredRectilinearSamplerState> box;
+  auto &state = box.state;
+  initStructuredRectilinearSampler(state, field);
+  return detail::appearanceSample(state, *field, *hit, t, normal);
 }
 
 VISRTX_CALLABLE float __direct_callable__rayMarchVolumeStructuredRectilinear(

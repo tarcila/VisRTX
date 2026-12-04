@@ -69,7 +69,8 @@ foreach(module IN LISTS probe_modules)
 endforeach()
 add_test(NAME rtx::MixedVolumeTrace COMMAND rtx_test_MixedVolumeTrace)
 add_test(NAME rtx::VolumeIntervals COMMAND rtx_test_MixedVolumeTrace --intervals)
-set_tests_properties(rtx::MixedVolumeTrace rtx::VolumeIntervals PROPERTIES TIMEOUT 120)
+add_test(NAME rtx::VolumeAppearance COMMAND rtx_test_MixedVolumeTrace --appearance)
+set_tests_properties(rtx::MixedVolumeTrace rtx::VolumeIntervals rtx::VolumeAppearance PROPERTIES TIMEOUT 120)
 
 # GPU unit test using the same compiled RGB kernel as the device library.
 add_executable(rtx_test_RGBExpansion test_RGBExpansion.cpp

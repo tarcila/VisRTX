@@ -233,6 +233,33 @@ VISRTX_CALLABLE vec3 __direct_callable__volumePointEmission(
   return result;
 }
 
+VISRTX_CALLABLE vec4 __direct_callable__volumeAppearanceSample(ScreenSample *ss,
+    const VolumeHit *hit,
+    float t,
+    vec3 *normal,
+    vec3 *emission,
+    float *bias)
+{
+  const vec3 p = hit->localRay.org + hit->localRay.dir * t;
+  vec4 result(0.f);
+  if (normal)
+    *normal = vec3(0.f);
+  MdlMedium medium{*ss, *hit};
+  withFieldSampler(*ss->frameData, *hit, [&](auto &state, const auto &field) {
+    MdlMedium::Sample sample;
+    vec3 j(0.f);
+    if (!medium.classify(p, sampleValue(state, field, p), sample, bias,
+            emission ? &j : nullptr))
+      return;
+    if (emission)
+      *emission = j;
+    if (normal)
+      *normal = detail::computeWorldNormal(state, field, p, hit->instance->worldToObject);
+    result = vec4(sample.albedo, sample.extinction);
+  });
+  return result;
+}
+
 VISRTX_CALLABLE float __direct_callable__volumeSampleDistance(ScreenSample *ss,
     const VolumeHit *hit,
     vec3 *albedo,

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <deque>
 #include <fstream>
 #include <iostream>
@@ -248,7 +249,8 @@ constexpr Family families[] = {{Slot::SpatialFieldSamplerRegular,
 OptixPipeline makePipeline(OptixDeviceContext ctx,
     Storage &store,
     OptixShaderBindingTable &sbt,
-    bool intervals)
+    bool intervals,
+    bool appearance)
 {
   Programs p{ctx};
   p.options.traversableGraphFlags =
@@ -261,7 +263,10 @@ OptixPipeline makePipeline(OptixDeviceContext ctx,
   auto mod = p.load(MixedVolumeProbe_PATH);
   OptixProgramGroupDesc pg{};
   pg.kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
-  pg.raygen = {mod, intervals ? "__raygen__intervalProbe" : "__raygen__probe"};
+  pg.raygen = {mod,
+      appearance      ? "__raygen__appearanceProbe"
+          : intervals ? "__raygen__intervalProbe"
+                      : "__raygen__probe"};
   auto rg = record(p.group(pg));
   sbt.raygenRecord = store.upload(&rg);
   pg = {};
@@ -292,7 +297,13 @@ OptixPipeline makePipeline(OptixDeviceContext ctx,
   pg.hitgroup.moduleIS = p.load(Intersectors_PATH);
   pg.hitgroup.entryFunctionNameIS = "__intersection__qualityVolume";
   hits[SBT_VOLUME_OFFSET] = record(p.group(pg));
-  if (intervals) {
+  if (appearance) {
+    pg.hitgroup.moduleCH = mod;
+    pg.hitgroup.entryFunctionNameCH = "__closesthit__legacyVolume";
+    pg.hitgroup.entryFunctionNameIS = "__intersection__volume";
+    hits[SBT_VOLUME_OFFSET] = record(p.group(pg));
+  }
+  if (intervals || appearance) {
     pg.hitgroup.moduleCH = nullptr;
     pg.hitgroup.entryFunctionNameCH = nullptr;
     pg.hitgroup.entryFunctionNameIS = "__intersection__volume";
@@ -315,12 +326,18 @@ OptixPipeline makePipeline(OptixDeviceContext ctx,
       dc.callables.moduleDC = field;
       dc.callables.entryFunctionNameDC = name.c_str();
       auto rec = record(p.group(dc));
-      if (family.slot == families[0].slot)
+      if (family.slot == families[0].slot && entry == Entry::SampleDistance)
         std::fill(callables.begin(), callables.end(), rec);
       callables[size_t(family.slot) + size_t(entry)] = rec;
     };
     callable(Entry::SampleDistance,
         std::string("__direct_callable__sampleDistance") + family.name);
+    if (appearance) {
+      callable(Entry::AppearanceSample,
+          std::string("__direct_callable__appearanceSample") + family.name);
+      callable(Entry::RayMarchVolume,
+          std::string("__direct_callable__rayMarchVolume") + family.name);
+    }
     if (family.slot == Slot::SpatialFieldSamplerCustom) {
       callable(Entry::Init, "__direct_callable__initCustomSampler");
       callable(Entry::SampleValue, "__direct_callable__sampleValueCustom");
@@ -536,7 +553,282 @@ void runIntervals(OptixDeviceContext ctx,
   }
 }
 
-void run(bool intervals)
+// One transformed unit cube per occurrence. Public IDs deliberately run
+// opposite to placement keys so an ID-based tie break fails.
+struct Medium
+{
+  float lo, hi, alpha, step;
+  unsigned key;
+  bool blue{};
+  int field{}; // x gradient, NaN, edge of hole, y gradient or z step
+  float unitDistance{1.f};
+};
+void runAppearance(OptixDeviceContext ctx,
+    Storage &store,
+    OptixPipeline pipeline,
+    const OptixShaderBindingTable &sbt)
+{
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float values[] = {0, 1, 0, 1, 0, 1, 0, 1};
+  const float holes[] = {nan, nan, nan, nan, nan, nan, nan, nan};
+  Texture gradient(cudaCreateChannelDesc<float>(),
+      {2, 2, 2},
+      values,
+      2 * sizeof(float),
+      false);
+  Texture hole(cudaCreateChannelDesc<float>(),
+      {2, 2, 2},
+      holes,
+      2 * sizeof(float),
+      false);
+  const float edge[] = {0, nan, 0, nan, 0, nan, 0, nan};
+  const float yValues[] = {0, 0, 1, 1, 0, 0, 1, 1};
+  Texture boundary(cudaCreateChannelDesc<float>(),
+      {2, 2, 2},
+      edge,
+      2 * sizeof(float),
+      false);
+  Texture yGradient(cudaCreateChannelDesc<float>(),
+      {2, 2, 2},
+      yValues,
+      2 * sizeof(float),
+      false);
+  const float zValues[] = {0, 0, 0, 0, 1, 1, 1, 1};
+  Texture zStep(cudaCreateChannelDesc<float>(),
+      {2, 2, 2},
+      zValues,
+      2 * sizeof(float),
+      false);
+  const float4 bins[] = {{0, 0, 1, 0}, {0, 0, 1, .75f}};
+  Texture lut(
+      cudaCreateChannelDesc<float4>(), {2, 0, 0}, bins, sizeof(bins), true);
+  const cudaTextureObject_t textures[] = {gradient.object,
+      hole.object,
+      boundary.object,
+      yGradient.object,
+      zStep.object};
+  SpatialFieldGPUData fields[5]{};
+  for (int i = 0; i < 5; ++i) {
+    auto &f = fields[i];
+    f.samplerCallableIndex = Slot::SpatialFieldSamplerRegular;
+    f.grid.dims = ivec3(1);
+    f.roi = f.grid.objectBounds = {vec3(0), vec3(1)};
+    auto &d = f.data.structuredRegular;
+    d = {};
+    d.texObj = textures[i];
+    d.invSpacing = vec3(1);
+    d.dims = ivec3(2);
+  }
+  const OptixAabb aabb{0, 0, 0, 1, 1, 1};
+  auto addr = store.upload(&aabb);
+  unsigned flags = OPTIX_GEOMETRY_FLAG_NONE;
+  OptixBuildInput box{};
+  box.type = OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;
+  box.customPrimitiveArray.aabbBuffers = &addr;
+  box.customPrimitiveArray.numPrimitives =
+      box.customPrimitiveArray.numSbtRecords = 1;
+  box.customPrimitiveArray.flags = &flags;
+  const auto gas = build(ctx, store, box);
+  FrameGPUData frame{};
+  frame.registry.fields =
+      reinterpret_cast<SpatialFieldGPUData *>(store.upload(fields, 5));
+  const float2 bounds{0, 1};
+  auto boundsPtr = reinterpret_cast<float2 *>(store.upload(&bounds));
+  Params p{};
+  p.appearance = reinterpret_cast<AppearanceOutput *>(
+      store.allocate(sizeof(AppearanceOutput)));
+  auto scene = [&](std::vector<Medium> media) {
+    std::vector<OptixInstance> instances;
+    std::vector<VolumeGPUData> volumes;
+    std::vector<InstanceVolumeGPUData> placements;
+    for (auto m : media) {
+      const int index = volumes.size();
+      auto &v = volumes.emplace_back();
+      v.id = 100 - m.key;
+      v.bounds = {vec3(0), vec3(1)};
+      v.stepSize = m.step;
+      auto &tf = v.data.tf1d;
+      tf.field = m.field;
+      if (m.field == 4) {
+        tf.tfTex = lut.object;
+        tf.valueRange = {0, 1};
+      }
+      tf.opacityBounds = boundsPtr;
+      tf.oneOverUnitDistance = 1.f / m.unitDistance;
+      tf.uniformOpacity = m.alpha;
+      tf.uniformColor = m.blue ? vec3(0, 0, 1) : vec3(1, 0, 0);
+      auto &iv = placements.emplace_back();
+      iv.id = 200 - m.key;
+      iv.placement = m.key;
+      VolumeBindingGPUData binding{index, 0};
+      iv.bindings =
+          reinterpret_cast<VolumeBindingGPUData *>(store.upload(&binding));
+      iv.worldToObject = mat3x4(1.f);
+      iv.worldToObject[2][2] = 1.f / (m.hi - m.lo);
+      auto &inst = instances.emplace_back();
+      inst.instanceId = index;
+      inst.sbtOffset = SBT_VOLUME_OFFSET;
+      inst.visibilityMask = VISRTX_MASK_VOLUME;
+      inst.transform[0] = inst.transform[5] = 1;
+      inst.transform[10] = m.hi - m.lo;
+      inst.transform[11] = m.lo;
+      inst.traversableHandle = gas;
+    }
+    frame.registry.volumes = reinterpret_cast<VolumeGPUData *>(
+        store.upload(volumes.data(), volumes.size()));
+    frame.world.volumeInstances = reinterpret_cast<InstanceVolumeGPUData *>(
+        store.upload(placements.data(), placements.size()));
+    frame.world.numVolumeInstances = placements.size();
+    OptixBuildInput input{};
+    input.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
+    input.instanceArray.instances =
+        store.upload(instances.data(), instances.size());
+    input.instanceArray.numInstances = instances.size();
+    frame.world.worldTraversable = build(ctx, store, input);
+    p.frame = reinterpret_cast<FrameGPUData *>(store.upload(&frame));
+  };
+  auto trace = [&](float end, unsigned draws, bool legacy = false) {
+    p.limit = end;
+    p.legacy = legacy;
+    p.draws = draws;
+    check(optixLaunch(
+        pipeline, nullptr, store.upload(&p), sizeof(p), &sbt, 1, 1, 1));
+    AppearanceOutput out;
+    check(cudaMemcpy(&out, p.appearance, sizeof(out), cudaMemcpyDeviceToHost));
+    require(out.state == out.expectedState,
+        "unexpected appearance RNG consumption");
+    return out;
+  };
+  auto close = [](float actual, float expected) {
+    return std::abs(actual - expected) <= .01f;
+  };
+  Medium a{1, 2, .5f, 1.f / 256, 2}, b{1, 2, .75f, 1.f / 512, 3, true, 3};
+  auto later = b;
+  later.lo = 3;
+  later.hi = 4;
+  scene({a, later});
+  for (auto [end, draws] :
+      {std::pair<float, unsigned>{.9f, 0}, {1.123f, 1}, {5.f, 2}}) {
+    auto old = trace(end, draws, true), now = trace(end, draws);
+    // Compare the payload fields, not struct padding (or tolerant floats).
+    require(std::memcmp(&old.color.x, &now.color.x, 3 * sizeof(float)) == 0
+            && std::memcmp(&old.normal.x, &now.normal.x, 3 * sizeof(float)) == 0
+            && std::memcmp(&old.alpha, &now.alpha, sizeof(float)) == 0
+            && std::memcmp(&old.depth, &now.depth, sizeof(float)) == 0
+            && old.object == now.object && old.instance == now.instance
+            && old.state == now.state && old.increment == now.increment,
+        "isolated/empty/disjoint legacy parity");
+  }
+  for (bool swap : {false, true}) {
+    scene(swap ? std::vector<Medium>{b, a} : std::vector<Medium>{a, b});
+    auto out = trace(2, 1);
+    require(close(out.alpha, .875f) && close(out.color.x, .875f / 3)
+            && close(out.color.z, .875f * 2 / 3) && out.object == 97
+            && out.instance == 197 && out.normal == vec3(0, -1, 0),
+        "weighted overlap and strongest extinction");
+  }
+  // The transformed blue field contributes only on its back half
+  // [1.375,1.625]. Sampling in the red field's coordinates or ignoring its
+  // texture transfer function changes both the color and optical depth.
+  scene({a, Medium{1.125f, 1.625f, 0, 1.f / 512, 3, true, 4}});
+  const auto textured = trace(2, 1);
+  const float blue = std::pow(.5f, .375f) * (1 - std::pow(.125f, .25f)) * 2 / 3;
+  const float alphaTexture = 1 - .5f * std::pow(.25f, .25f);
+  require(close(textured.alpha, alphaTexture) && close(textured.color.z, blue)
+          && close(textured.color.x, alphaTexture - blue),
+      "transformed field and transfer function");
+  // Coarse-only crossing at z=1.0145. Insert a transparent finer grid
+  // across that crossing; its step is local and scaled by insert length.
+  scene({a});
+  auto coarse = trace(2, 1);
+  Medium fine{1.011f, 1.031f, 0.f, 1.f / 256, 3, true};
+  scene({a, fine});
+  p.lower = .003f;
+  auto split = trace(2, 1);
+  const double h = double(fine.hi - fine.lo) * fine.step;
+  const double crossing = 1 + std::log(.99) / std::log(.5);
+  const double cell = std::floor((crossing - p.lower) / h);
+  require(close(coarse.alpha, .5f) && close(split.alpha, .5f)
+          && std::abs(split.depth - coarse.depth) <= a.step
+          && std::abs(split.depth - (p.lower + (cell + split.phase) * h))
+              < 2.e-6,
+      "fine transparent insert changed extinction or crossing lattice");
+  p.lower = 0;
+  b.alpha = .5f;
+  scene({b, a});
+  auto tie = trace(2, 1);
+  require(
+      tie.object == 98 && tie.instance == 198 && tie.normal == vec3(-1, 0, 0),
+      "extinction tie must choose least occurrence key");
+  for (auto invalid :
+      {0.f, -1.f, nan, std::numeric_limits<float>::infinity()}) {
+    b.step = invalid;
+    scene({b, a});
+    auto out = trace(2, 1);
+    require(close(out.alpha, .5f) && out.color.z == 0 && out.object == 98,
+        "invalid spacing contributed");
+  }
+  b.step = a.step;
+  b.field = 1;
+  scene({a, b});
+  auto holeOut = trace(2, 1);
+  require(close(holeOut.alpha, .5f) && holeOut.color.z == 0,
+      "NaN field contributed");
+  a.field = 2;
+  scene({a, b});
+  auto edgeOut = trace(2, 1);
+  require(edgeOut.normal == vec3(0) && close(edgeOut.alpha, .5f),
+      "finite sample adjacent to a NaN must not publish a NaN normal");
+  a.field = 0;
+  a.alpha = 0;
+  scene({a, b});
+  auto empty = trace(2, 1);
+  require(empty.alpha == 0 && empty.color == vec3(0) && empty.object == ~0u,
+      "zero extinction");
+  a.alpha = .005f;
+  scene({a, b});
+  auto thin = trace(2, 1);
+  require(thin.alpha > 0 && thin.alpha <= .01f && thin.object == ~0u
+          && thin.depth > 2,
+      "no threshold crossing");
+  a.alpha = 1;
+  a.unitDistance = 100;
+  scene({a, b});
+  require(close(trace(2, 1).alpha, 1 - std::pow(0x1p-24, .01)),
+      "finite opacity-one extinction ceiling");
+  // Two disjoint mixed components must share one phase, not consume one per
+  // active set or component. Check both opacity stopping conventions.
+  a = {1, 2, .9f, 1.f / 256, 2};
+  b = {1, 2, .95f, 1.f / 256, 3, true};
+  auto c = a, d = b;
+  c.lo = d.lo = 3;
+  c.hi = d.hi = 4;
+  c.key = 4;
+  d.key = 5;
+  scene({a, b, c, d});
+  require(std::abs(trace(4, 1).alpha - .995f) < .0001f,
+      ".99 stop between segments");
+  b.alpha = .995f;
+  scene({a, b});
+  require(trace(2, 1).alpha == 1.f, ".999 snap within a segment");
+  a.alpha = b.alpha = c.alpha = d.alpha = .125f;
+  scene({a, b, c, d});
+  require(close(trace(4, 1).alpha, 1 - std::pow(.875f, 4)),
+      "one phase across disjoint mixed components");
+  std::vector<Medium> many(10, Medium{1, 2, .125f, 1.f / 256, 0});
+  for (unsigned i = 0; i < many.size(); ++i) {
+    many[i].key = i;
+    many[i].blue = i % 2;
+  }
+  scene(many);
+  auto overflow = trace(2, 1);
+  const float alpha = 1 - std::pow(.875f, 10);
+  require(close(overflow.alpha, alpha) && close(overflow.color.x, alpha * .5f)
+          && close(overflow.color.z, alpha * .5f),
+      "lost or repeated medium on overflow");
+}
+
+void run(bool intervals, bool appearance)
 {
   check(cudaFree(nullptr));
   check(optixInit());
@@ -554,7 +846,11 @@ void run(bool intervals)
       nonstd::make_scope_exit([&] { optixDeviceContextDestroy(ctx); });
   Storage storage;
   OptixShaderBindingTable sbt{};
-  auto pipeline = makePipeline(ctx, storage, sbt, intervals);
+  auto pipeline = makePipeline(ctx, storage, sbt, intervals, appearance);
+  if (appearance) {
+    runAppearance(ctx, storage, pipeline, sbt);
+    return;
+  }
   if (intervals) {
     runIntervals(ctx, storage, pipeline, sbt);
     return;
@@ -808,7 +1104,8 @@ void run(bool intervals)
 int main(int argc, char **argv)
 {
   try {
-    run(argc == 2 && std::string(argv[1]) == "--intervals");
+    run(argc == 2 && std::string(argv[1]) == "--intervals",
+        argc == 2 && std::string(argv[1]) == "--appearance");
   } catch (const std::exception &e) {
     std::cerr << "MixedVolumeTrace: " << e.what() << '\n';
     return 1;

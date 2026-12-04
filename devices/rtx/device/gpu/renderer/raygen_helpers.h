@@ -39,7 +39,7 @@
 #include "gpu/renderer/fog.h"
 #include "gpu/sampleOrdinal.h"
 #include "gpu/shadingState.h"
-#include "gpu/volumeIntegration.h"
+#include "gpu/volumeAppearance.h"
 
 // Shared helper functions for ray generation across renderers
 
@@ -142,48 +142,35 @@ VISRTX_DEVICE void renderPixel(
 
       float hitDist = surfaceHit.foundHit ? surfaceHit.t : ray.t.upper;
 
-      VolumeMarchColors volumeColors;
-      vec3 volumeNormal(0.f);
-      float volumeOpacity = 0.f;
-      float volumeT = 1.f;
-      uint32_t volObjID = ~0u;
-      uint32_t volInstID = ~0u;
-
-      float volumeDepth = rayMarchAllVolumes(ss,
-          ray,
-          RayType::PRIMARY,
-          hitDist,
-          rendererParams.inverseVolumeSamplingRate,
-          volumeColors,
-          volumeOpacity,
-          trackVolumeT ? &volumeT : nullptr,
-          volObjID,
-          volInstID,
-          &volumeNormal,
-          scatter);
-
-      outputColor += remainingT * volumeColors.radiance;
-      outputColor += remainingT * volumeColors.appearance;
-
-      bool volumeHit = volumeDepth < hitDist;
+      Ray clipped = ray;
+      clipped.t.upper = hitDist;
+      const auto volume = marchAppearance(ss, clipped,
+          rendererParams.inverseVolumeSamplingRate, true, scatter, trackVolumeT);
+      outputColor += remainingT * volume.radiance;
+      if (trackVolumeT)
+        outputColor += remainingT * volume.color;
+      const bool volumeHit = volume.depth < hitDist;
       if (volumeHit) {
-        const float volumeNormalLength = glm::length(volumeNormal);
+        const float volumeNormalLength = glm::length(volume.normal);
         const vec3 outputVolumeNormal = volumeNormalLength > MIN_NORMAL_LENGTH
-            ? volumeNormal * (1.f / volumeNormalLength)
+            ? volume.normal * (1.f / volumeNormalLength)
             : FALLBACK_NORMAL;
-        accumulateValue(outputAlbedo,
-            volumeColors.appearance + volumeColors.scatteringAlbedo,
+        if (!trackVolumeT)
+          outputColor += remainingT * volume.color;
+        accumulateValue(outputAlbedo, volume.color + volume.physicalAlbedo,
             outputOpacity);
         accumulateNormal(outputNormal, outputVolumeNormal, outputOpacity);
 
-        depth = volumeDepth;
-        objID = volObjID;
-        instID = volInstID;
-        primID = volObjID;
+        depth = volume.depth;
+        objID = volume.objID;
+        instID = volume.instID;
+        primID = volume.objID;
       }
 
-      accumulateValue(outputOpacity, volumeOpacity, outputOpacity);
-      remainingT *= trackVolumeT ? volumeT : 1.f - volumeOpacity;
+      if (volumeHit || volume.color == vec3(0.f) || trackVolumeT) {
+        accumulateValue(outputOpacity, volume.opacity, outputOpacity);
+        remainingT *= volume.transmission;
+      }
 
       // An analytic area-light proxy: an opaque emitter with no Material, so
       // it must never reach materialInitShading. Deposit its radiance, cover

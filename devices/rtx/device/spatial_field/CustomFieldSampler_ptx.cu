@@ -111,6 +111,7 @@ VISRTX_CALLABLE vec3 __direct_callable__sampleNormalCustom(
 VISRTX_CALLABLE float __direct_callable__sampleDistanceCustom(ScreenSample *ss,
     const VolumeHit *hit,
     vec3 *albedo,
+    float *extinction,
     bool *didScatter,
     vec3 *normal)
 {
@@ -124,6 +125,7 @@ VISRTX_CALLABLE float __direct_callable__sampleDistanceCustom(ScreenSample *ss,
       samplerState,
       field,
       *albedo,
+      *extinction,
       *didScatter,
       normal);
 }
@@ -138,6 +140,17 @@ VISRTX_CALLABLE void __direct_callable__ratioTrackTransmittanceCustom(
 
   detail::woodcockRatioTrackTransmittance(
       *ss, *hit, samplerState, field, *attenuation);
+}
+
+VISRTX_CALLABLE vec4 __direct_callable__appearanceSampleCustom(
+    const SpatialFieldGPUData *field,
+    const VolumeHit *hit,
+    float t,
+    vec3 *normal)
+{
+  VolumeSamplingState state;
+  initSamplerState(state, *field);
+  return detail::appearanceSample(state, *field, *hit, t, normal);
 }
 
 VISRTX_CALLABLE float __direct_callable__rayMarchVolumeCustom(ScreenSample *ss,

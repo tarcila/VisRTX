@@ -45,6 +45,7 @@
 #include "gpu/sbt.h"
 #include "gpu/shadingState.h"
 #include "gpu/volumeLightSupport.h"
+#include "gpu/volumeIntervals.h"
 
 // optix
 #include <optix_device.h>
@@ -227,28 +228,28 @@ VISRTX_DEVICE vec3 scoreVolumeEmission(ScreenSample &ss,
     Ray ray,
     const vec3 *coveredReceiver)
 {
+  const auto &world = ss.frameData->world;
   vec3 emission(0.f);
-  while (ray.t.lower < ray.t.upper) {
-    VolumeHit hit{};
-    intersectVolume(ss, ray, RayType::PRIMARY, &hit);
-    if (!hit.foundHit)
-      break;
-    hit.localRay.t.upper = fminf(hit.localRay.t.upper, ray.t.upper);
-    const float length = hit.localRay.t.upper - hit.localRay.t.lower;
-    if (hit.volume->type == VolumeType::MDL && length > 0.f
-        && (!coveredReceiver || !registeredVolumeEmitter(ss.frameData->world, hit)
-            || !outsideVolumeEmitter(hit, *coveredReceiver))) {
+  if (!world.numVolumeEmitters && !world.hasUnregisteredVolumeEmitter)
+    return emission;
+  auto visit = [&](bool, float lo, float hi, const ActiveVolumes &active) {
+    active.forEach([&](const VolumeInterval &v) {
+      const auto &hit = v.hit;
+      if (hit.volume->type != VolumeType::MDL
+          || (coveredReceiver && registeredVolumeEmitter(world, hit)
+              && outsideVolumeEmitter(hit, *coveredReceiver)))
+        return;
+      const float length = hi - lo;
       const auto &r = hit.localRay;
-      const vec3 p = r.org + r.dir * r.t.lower
+      const vec3 p = r.org + r.dir * lo
           + r.dir * (length * pcg_uniform(&ss.rs));
       emission += length * optixDirectCall<vec3>(
           volumeCallableIndex(ss, hit, VolumeShaderEntryPoints::PointEmission),
           &ss, &hit, &p);
-    }
-    if (!(ray.t.lower < hit.localRay.t.upper))
-      break;
-    ray.t.lower = hit.localRay.t.upper;
-  }
+    });
+    return true;
+  };
+  forEachActiveSegment(ss, ray, visit);
   return emission;
 }
 } // namespace visrtx

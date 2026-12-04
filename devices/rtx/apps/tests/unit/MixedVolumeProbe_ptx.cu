@@ -35,6 +35,14 @@ struct IntervalOutput
   unsigned count;
   bool invalidHit;
 };
+struct AppearanceOutput
+{
+  visrtx::vec3 color{}, normal{};
+  float alpha{}, depth{};
+  unsigned object{~0u}, instance{~0u};
+  uint64_t state{}, increment{}, expectedState{};
+  float phase{};
+};
 struct Params
 {
   OptixTraversableHandle world;
@@ -48,17 +56,66 @@ struct Params
   IntervalOutput *intervals;
   float lower;
   bool tiny;
+  AppearanceOutput *appearance;
+  bool legacy;
+  unsigned draws;
 };
 } // namespace probe
 
 #ifdef __CUDACC__
+#include "gpu/populateHit.h"
 #include "gpu/qualityEvent.h"
-#include "gpu/volumeIntegration.h"
+#include "gpu/volumeAppearance.h"
 #include "gpu/volumeIntervals.h"
 
 using namespace visrtx;
 using namespace probe;
 extern "C" __constant__ Params probeParams;
+
+VISRTX_GLOBAL void __closesthit__legacyVolume()
+{
+  ray::populateVolumeHit(ray::rayData<VolumeHit>());
+}
+
+VISRTX_GLOBAL void __raygen__appearanceProbe()
+{
+  ScreenSample ss{};
+  ss.frameData = probeParams.frame;
+  pcg_init(&ss.rs, 31, 29);
+  Ray ray{{.25f, .25f, probeParams.originZ},
+      {0, 0, 1},
+      {probeParams.lower, probeParams.limit}};
+  AppearanceOutput out{};
+  auto stream = ss.rs;
+  out.phase = pcg_uniform(&stream);
+  stream = ss.rs;
+  for (unsigned i = 0; i < probeParams.draws; ++i)
+    pcg_uniform(&stream);
+  out.expectedState = stream.state;
+  if (probeParams.legacy) {
+    out.depth = rayMarchAllVolumes(ss,
+        ray,
+        0,
+        ray.t.upper,
+        1.f,
+        out.color,
+        out.alpha,
+        out.object,
+        out.instance,
+        &out.normal);
+  } else {
+    const auto result = marchAppearance(ss, ray, 1.f, true);
+    out.color = result.color;
+    out.alpha = result.opacity;
+    out.depth = result.depth;
+    out.object = result.objID;
+    out.instance = result.instID;
+    out.normal = result.normal;
+  }
+  out.state = ss.rs.state;
+  out.increment = ss.rs.inc;
+  *probeParams.appearance = out;
+}
 
 VISRTX_GLOBAL void __raygen__intervalProbe()
 {

@@ -85,6 +85,7 @@ enum class VolumeShaderEntryPoints
   RatioTrackTransmittance,
   RayMarchVolume,
   PointEmission,
+  AppearanceSample,
   Count
 };
 
@@ -97,6 +98,7 @@ enum class SpatialFieldSamplerEntryPoints
   SampleDistance = 0,
   RatioTrackTransmittance,
   RayMarchVolume,
+  AppearanceSample, // field/TF at one shared lattice position
   Count, // built-in families reserve this many callable slots
 
   // Custom-field-only hooks. Built-in families sample inline — their concrete

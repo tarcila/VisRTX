@@ -798,6 +798,10 @@ void Renderer::initOptixPipeline()
         "__direct_callable__rayMarchVolumeStructuredRegular";
     callableDescs[SBT_CALLABLE_SPATIAL_FIELD_REGULAR_OFFSET
         + int(SpatialFieldSamplerEntryPoints::RayMarchVolume)] = samplerDesc;
+    samplerDesc.callables.entryFunctionNameDC =
+        "__direct_callable__appearanceSampleStructuredRegular";
+    callableDescs[SBT_CALLABLE_SPATIAL_FIELD_REGULAR_OFFSET
+        + int(SpatialFieldSamplerEntryPoints::AppearanceSample)] = samplerDesc;
 
     // NanoVDB samplers
     samplerDesc.callables.moduleDC = state.fieldSamplers.nvdb;
@@ -827,6 +831,10 @@ void Renderer::initOptixPipeline()
         "__direct_callable__rayMarchVolumeNvdbFp4";
     callableDescs[SBT_CALLABLE_SPATIAL_FIELD_NVDB_FP4_OFFSET
         + int(SpatialFieldSamplerEntryPoints::RayMarchVolume)] = samplerDesc;
+    samplerDesc.callables.entryFunctionNameDC =
+        "__direct_callable__appearanceSampleNvdbFp4";
+    callableDescs[SBT_CALLABLE_SPATIAL_FIELD_NVDB_FP4_OFFSET
+        + int(SpatialFieldSamplerEntryPoints::AppearanceSample)] = samplerDesc;
 
     // Fp8
     samplerDesc.callables.entryFunctionNameDC =
@@ -842,6 +850,10 @@ void Renderer::initOptixPipeline()
         "__direct_callable__rayMarchVolumeNvdbFp8";
     callableDescs[SBT_CALLABLE_SPATIAL_FIELD_NVDB_FP8_OFFSET
         + int(SpatialFieldSamplerEntryPoints::RayMarchVolume)] = samplerDesc;
+    samplerDesc.callables.entryFunctionNameDC =
+        "__direct_callable__appearanceSampleNvdbFp8";
+    callableDescs[SBT_CALLABLE_SPATIAL_FIELD_NVDB_FP8_OFFSET
+        + int(SpatialFieldSamplerEntryPoints::AppearanceSample)] = samplerDesc;
 
     // Fp16
     samplerDesc.callables.entryFunctionNameDC =
@@ -857,6 +869,10 @@ void Renderer::initOptixPipeline()
         "__direct_callable__rayMarchVolumeNvdbFp16";
     callableDescs[SBT_CALLABLE_SPATIAL_FIELD_NVDB_FP16_OFFSET
         + int(SpatialFieldSamplerEntryPoints::RayMarchVolume)] = samplerDesc;
+    samplerDesc.callables.entryFunctionNameDC =
+        "__direct_callable__appearanceSampleNvdbFp16";
+    callableDescs[SBT_CALLABLE_SPATIAL_FIELD_NVDB_FP16_OFFSET
+        + int(SpatialFieldSamplerEntryPoints::AppearanceSample)] = samplerDesc;
 
     // FpN
     samplerDesc.callables.entryFunctionNameDC =
@@ -872,6 +888,10 @@ void Renderer::initOptixPipeline()
         "__direct_callable__rayMarchVolumeNvdbFpN";
     callableDescs[SBT_CALLABLE_SPATIAL_FIELD_NVDB_FPN_OFFSET
         + int(SpatialFieldSamplerEntryPoints::RayMarchVolume)] = samplerDesc;
+    samplerDesc.callables.entryFunctionNameDC =
+        "__direct_callable__appearanceSampleNvdbFpN";
+    callableDescs[SBT_CALLABLE_SPATIAL_FIELD_NVDB_FPN_OFFSET
+        + int(SpatialFieldSamplerEntryPoints::AppearanceSample)] = samplerDesc;
 
     // Float
     samplerDesc.callables.entryFunctionNameDC =
@@ -887,6 +907,10 @@ void Renderer::initOptixPipeline()
         "__direct_callable__rayMarchVolumeNvdbFloat";
     callableDescs[SBT_CALLABLE_SPATIAL_FIELD_NVDB_FLOAT_OFFSET
         + int(SpatialFieldSamplerEntryPoints::RayMarchVolume)] = samplerDesc;
+    samplerDesc.callables.entryFunctionNameDC =
+        "__direct_callable__appearanceSampleNvdbFloat";
+    callableDescs[SBT_CALLABLE_SPATIAL_FIELD_NVDB_FLOAT_OFFSET
+        + int(SpatialFieldSamplerEntryPoints::AppearanceSample)] = samplerDesc;
 
     // StructuredRectilinear sampler
     samplerDesc.callables.moduleDC = state.fieldSamplers.structuredRectilinear;
@@ -906,6 +930,10 @@ void Renderer::initOptixPipeline()
         "__direct_callable__rayMarchVolumeStructuredRectilinear";
     callableDescs[SBT_CALLABLE_SPATIAL_FIELD_RECTILINEAR_OFFSET
         + int(SpatialFieldSamplerEntryPoints::RayMarchVolume)] = samplerDesc;
+    samplerDesc.callables.entryFunctionNameDC =
+        "__direct_callable__appearanceSampleStructuredRectilinear";
+    callableDescs[SBT_CALLABLE_SPATIAL_FIELD_RECTILINEAR_OFFSET
+        + int(SpatialFieldSamplerEntryPoints::AppearanceSample)] = samplerDesc;
 
     // NanoVDB rectilinear samplers
     samplerDesc.callables.moduleDC = state.fieldSamplers.nvdbRectilinear;
@@ -935,6 +963,10 @@ void Renderer::initOptixPipeline()
         "__direct_callable__rayMarchVolumeNvdbRectilinearFp4";
     callableDescs[SBT_CALLABLE_SPATIAL_FIELD_NVDB_REC_FP4_OFFSET
         + int(SpatialFieldSamplerEntryPoints::RayMarchVolume)] = samplerDesc;
+    samplerDesc.callables.entryFunctionNameDC =
+        "__direct_callable__appearanceSampleNvdbRectilinearFp4";
+    callableDescs[SBT_CALLABLE_SPATIAL_FIELD_NVDB_REC_FP4_OFFSET
+        + int(SpatialFieldSamplerEntryPoints::AppearanceSample)] = samplerDesc;
 
     // Fp8
     samplerDesc.callables.entryFunctionNameDC =
@@ -950,6 +982,10 @@ void Renderer::initOptixPipeline()
         "__direct_callable__rayMarchVolumeNvdbRectilinearFp8";
     callableDescs[SBT_CALLABLE_SPATIAL_FIELD_NVDB_REC_FP8_OFFSET
         + int(SpatialFieldSamplerEntryPoints::RayMarchVolume)] = samplerDesc;
+    samplerDesc.callables.entryFunctionNameDC =
+        "__direct_callable__appearanceSampleNvdbRectilinearFp8";
+    callableDescs[SBT_CALLABLE_SPATIAL_FIELD_NVDB_REC_FP8_OFFSET
+        + int(SpatialFieldSamplerEntryPoints::AppearanceSample)] = samplerDesc;
 
     // Fp16
     samplerDesc.callables.entryFunctionNameDC =
@@ -965,6 +1001,10 @@ void Renderer::initOptixPipeline()
         "__direct_callable__rayMarchVolumeNvdbRectilinearFp16";
     callableDescs[SBT_CALLABLE_SPATIAL_FIELD_NVDB_REC_FP16_OFFSET
         + int(SpatialFieldSamplerEntryPoints::RayMarchVolume)] = samplerDesc;
+    samplerDesc.callables.entryFunctionNameDC =
+        "__direct_callable__appearanceSampleNvdbRectilinearFp16";
+    callableDescs[SBT_CALLABLE_SPATIAL_FIELD_NVDB_REC_FP16_OFFSET
+        + int(SpatialFieldSamplerEntryPoints::AppearanceSample)] = samplerDesc;
 
     // FpN
     samplerDesc.callables.entryFunctionNameDC =
@@ -980,6 +1020,10 @@ void Renderer::initOptixPipeline()
         "__direct_callable__rayMarchVolumeNvdbRectilinearFpN";
     callableDescs[SBT_CALLABLE_SPATIAL_FIELD_NVDB_REC_FPN_OFFSET
         + int(SpatialFieldSamplerEntryPoints::RayMarchVolume)] = samplerDesc;
+    samplerDesc.callables.entryFunctionNameDC =
+        "__direct_callable__appearanceSampleNvdbRectilinearFpN";
+    callableDescs[SBT_CALLABLE_SPATIAL_FIELD_NVDB_REC_FPN_OFFSET
+        + int(SpatialFieldSamplerEntryPoints::AppearanceSample)] = samplerDesc;
 
     // Float
     samplerDesc.callables.entryFunctionNameDC =
@@ -995,6 +1039,10 @@ void Renderer::initOptixPipeline()
         "__direct_callable__rayMarchVolumeNvdbRectilinearFloat";
     callableDescs[SBT_CALLABLE_SPATIAL_FIELD_NVDB_REC_FLOAT_OFFSET
         + int(SpatialFieldSamplerEntryPoints::RayMarchVolume)] = samplerDesc;
+    samplerDesc.callables.entryFunctionNameDC =
+        "__direct_callable__appearanceSampleNvdbRectilinearFloat";
+    callableDescs[SBT_CALLABLE_SPATIAL_FIELD_NVDB_REC_FLOAT_OFFSET
+        + int(SpatialFieldSamplerEntryPoints::AppearanceSample)] = samplerDesc;
 
     // Custom field sampler (from devices/visrtx)
     // A single callable pair handles all custom field subtypes via type
@@ -1028,6 +1076,10 @@ void Renderer::initOptixPipeline()
         "__direct_callable__rayMarchVolumeCustom";
     callableDescs[SBT_CALLABLE_CUSTOM_OFFSET
         + int(SpatialFieldSamplerEntryPoints::RayMarchVolume)] = samplerDesc;
+    samplerDesc.callables.entryFunctionNameDC =
+        "__direct_callable__appearanceSampleCustom";
+    callableDescs[SBT_CALLABLE_CUSTOM_OFFSET
+        + int(SpatialFieldSamplerEntryPoints::AppearanceSample)] = samplerDesc;
 
 #ifdef USE_MDL
     if (state.mdl) {

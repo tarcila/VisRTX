@@ -30,9 +30,8 @@
  */
 
 // OptiX direct-callable entry points for the structured regular sampler.
-// Only the Woodcock-body callables are exposed via the SBT; value/normal/init
-// sampling stays inline (StructuredRegularSamplerInline.h) since the bodies
-// below resolve sampleValue/sampleNormal by ADL on the concrete state type.
+// Integration callables (including the overlap point query) resolve the
+// concrete field value and normal samplers inline.
 
 #include "StructuredRegularSamplerInline.h"
 #include "gpu/volumeIntegrationDetail.h"
@@ -44,6 +43,7 @@ VISRTX_CALLABLE float __direct_callable__sampleDistanceStructuredRegular(
     ScreenSample *ss,
     const VolumeHit *hit,
     vec3 *albedo,
+    float *extinction,
     bool *didScatter,
     vec3 *normal)
 {
@@ -57,6 +57,7 @@ VISRTX_CALLABLE float __direct_callable__sampleDistanceStructuredRegular(
       samplerState,
       field,
       *albedo,
+      *extinction,
       *didScatter,
       normal);
 }
@@ -72,6 +73,18 @@ __direct_callable__ratioTrackTransmittanceStructuredRegular(
   initStructuredRegularSampler(samplerState, &field);
   detail::woodcockRatioTrackTransmittance(
       *ss, *hit, samplerState, field, *attenuation);
+}
+
+VISRTX_CALLABLE vec4 __direct_callable__appearanceSampleStructuredRegular(
+    const SpatialFieldGPUData *field,
+    const VolumeHit *hit,
+    float t,
+    vec3 *normal)
+{
+  SamplerStateBox<StructuredRegularSamplerState> box;
+  auto &state = box.state;
+  initStructuredRegularSampler(state, field);
+  return detail::appearanceSample(state, *field, *hit, t, normal);
 }
 
 VISRTX_CALLABLE float __direct_callable__rayMarchVolumeStructuredRegular(
