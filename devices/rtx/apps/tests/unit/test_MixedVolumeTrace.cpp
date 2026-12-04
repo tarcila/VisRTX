@@ -455,6 +455,7 @@ void run()
   p.volume = reinterpret_cast<VolumeGPUData *>(storage.upload(&vol));
   p.originZ = 0;
   p.analytic = 0;
+  p.rejectSurface = 0;
   for (const auto &family : families) {
     SpatialFieldGPUData f{};
     f.samplerCallableIndex = family.slot;
@@ -493,7 +494,9 @@ void run()
         reinterpret_cast<SpatialFieldGPUData *>(storage.upload(&f));
     p.frame = reinterpret_cast<FrameGPUData *>(storage.upload(&frame));
     // Seed 19 puts the first real collision in the later-entered volume.
-    for (unsigned seed : {1u, 19u, 113u}) {
+    // Seed 14892 puts both sampled collisions behind the surface at t=2.
+    constexpr unsigned surfaceFirstSeed = 14892u;
+    for (unsigned seed : {1u, 19u, 113u, surfaceFirstSeed}) {
       p.seed = seed;
       p.world = worlds[0];
       auto a = trace(5, 1);
@@ -516,13 +519,21 @@ void run()
       const Result winner = a.t < b.t ? a : b;
       require(winner.occurrence == (seed == 19 ? 13u : 11u),
           "seed did not select expected occurrence");
+      const Result surface{Surface, 2, 12};
+      const bool surfaceFirst = seed == surfaceFirstSeed;
+      require(surfaceFirst ? surface.t < winner.t : winner.t < surface.t,
+          "seed did not select expected surface/volume ordering");
       for (auto w : worlds) {
         p.world = w;
-        expect(trace(5, 7), winner, "sampled winner");
-        expect(trace(std::nextafter(winner.t, 5.f), 7),
+        expect(trace(5, 7),
+            surfaceFirst ? surface : winner,
+            surfaceFirst ? "nearer accepted surface" : "nearer sampled volume");
+        // Isolate the volumes when replaying or suppressing the sampled hit.
+        expect(trace(5, 5), winner, "sampled winner");
+        expect(trace(std::nextafter(winner.t, 5.f), 5),
             winner,
             "sampled prefix replay");
-        expect(trace(std::nextafter(winner.t, 0.f), 7),
+        expect(trace(std::nextafter(winner.t, 0.f), 5),
             {},
             "sampled prefix suppression");
       }
