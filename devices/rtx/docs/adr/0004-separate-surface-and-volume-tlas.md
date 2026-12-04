@@ -1,5 +1,7 @@
 # Separate surface and volume TLAS
 
+**Superseded by [ADR 0012: Single world traversal](0012-single-world-traversal.md).**
+
 The world builds two top-level acceleration structures — one for surfaces, one
 for volumes — traversed independently, instead of a single TLAS with OptiX
 visibility masks. The reason is hit semantics, not performance: surface

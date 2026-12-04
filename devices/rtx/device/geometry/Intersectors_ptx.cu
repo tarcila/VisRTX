@@ -1331,12 +1331,14 @@ VISRTX_DEVICE void intersectGeometry()
 
 // Main intersection dispatch /////////////////////////////////////////////////
 
-VISRTX_GLOBAL void __intersection__()
+VISRTX_GLOBAL void __intersection__geometry()
 {
-  if (ray::isIntersectingSurfaces())
-    intersectGeometry();
-  else
-    intersectVolume();
+  intersectGeometry();
+}
+
+VISRTX_GLOBAL void __intersection__volume()
+{
+  intersectVolume();
 }
 
 // Analytic area-light proxy intersection (ADR 0009) //////////////////////////

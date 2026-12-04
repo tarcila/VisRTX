@@ -69,7 +69,7 @@ struct Group : public Object
   Span<DeviceObjectIndex> surfaceTriangleGPUIndices() const;
   Span<DeviceObjectIndex> surfaceCurveGPUIndices() const;
   Span<DeviceObjectIndex> surfaceUserGPUIndices() const;
-  Span<DeviceObjectIndex> volumeGPUIndices() const;
+  const VolumeBindingGPUData *volumeBindings() const;
   Span<DeviceObjectIndex> lightGPUIndices() const;
 
   DeviceObjectIndex firstHDRI() const;
@@ -97,7 +97,6 @@ struct Group : public Object
   void partitionValidVolumes();
   void partitionValidLights();
   void buildSurfaceGPUData();
-  void buildVolumeGPUData();
   void buildLightGPUData();
 
   // Geometry //
@@ -117,7 +116,7 @@ struct Group : public Object
   helium::ChangeObserverPtr<ObjectArray> m_volumeData;
   std::vector<Volume *> m_volumes;
 
-  DeviceBuffer m_volumeObjectIndices;
+  HostDeviceArray<VolumeBindingGPUData> m_volumeBindings;
 
   // Light //
 

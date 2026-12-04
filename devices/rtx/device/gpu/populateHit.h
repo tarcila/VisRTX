@@ -159,7 +159,9 @@ VISRTX_DEVICE uint32_t objID()
 
 VISRTX_DEVICE uint32_t instID()
 {
-  return optixGetInstanceIndex();
+  // World assigns instanceId in the hit class's table, independently of
+  // the position of the OptixInstance in the shared TLAS.
+  return optixGetInstanceId();
 }
 
 VISRTX_DEVICE ScreenSample &screenSample()
@@ -193,8 +195,14 @@ VISRTX_DEVICE const SurfaceGPUData &surfaceData(const FrameGPUData &frameData)
 VISRTX_DEVICE const VolumeGPUData &volumeData(const FrameGPUData &frameData)
 {
   auto &inst = frameData.world.volumeInstances[ray::instID()];
-  auto idx = inst.volumes[ray::objID()];
+  auto idx = inst.bindings[ray::objID()].volume;
   return frameData.registry.volumes[idx];
+}
+
+VISRTX_DEVICE VolumeOccurrenceKey volumeOccurrenceKey(const FrameGPUData &fd)
+{
+  const auto &inst = fd.world.volumeInstances[ray::instID()];
+  return {inst.placement, inst.bindings[ray::objID()].binding};
 }
 
 VISRTX_DEVICE const SpatialFieldGPUData &fieldData(

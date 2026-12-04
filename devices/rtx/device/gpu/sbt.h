@@ -36,6 +36,18 @@
 
 namespace visrtx {
 
+// Each renderer supplies one row per ray type. GAS index selects a binding
+// within the typed instance record, not another SBT slot (trace stride zero).
+enum : uint32_t
+{
+  SBT_TRIANGLE_OFFSET,
+  SBT_CURVE_OFFSET,
+  SBT_CUSTOM_OFFSET,
+  SBT_VOLUME_OFFSET,
+  SBT_LIGHT_PROXY_OFFSET,
+  NUM_SBT_PRIMITIVE_INTERSECTOR_ENTRIES
+};
+
 // Must match the order in which the shaders are pushed to the SBT in
 // Renderer.cpp
 enum class SurfaceShaderEntryPoints

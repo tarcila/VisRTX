@@ -579,131 +579,62 @@ void Renderer::initOptixPipeline()
     m_hitgroupPGs.resize(
         hitgroupNames.size() * NUM_SBT_PRIMITIVE_INTERSECTOR_ENTRIES);
 
-    int i = 0;
-    for (auto &hgn : hitgroupNames) {
-      // Triangles
-      {
-        OptixProgramGroupOptions pgOptions = {};
-        OptixProgramGroupDesc pgDesc = {};
-        pgDesc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-
-        pgDesc.hitgroup.moduleCH = shadingModule;
-        pgDesc.hitgroup.entryFunctionNameCH = hgn.closestHit.c_str();
-
-        if (!hgn.anyHit.empty()) {
-          pgDesc.hitgroup.moduleAH = shadingModule;
-          pgDesc.hitgroup.entryFunctionNameAH = hgn.anyHit.c_str();
+    for (size_t rayType = 0; rayType < hitgroupNames.size(); ++rayType) {
+      const auto &names = hitgroupNames[rayType];
+      auto *row = m_hitgroupPGs.data()
+          + rayType * NUM_SBT_PRIMITIVE_INTERSECTOR_ENTRIES;
+      auto makeGroup = [&](uint32_t slot,
+                           OptixModule intersector,
+                           const char *is,
+                           const char *ch,
+                           const char *ah) {
+        OptixProgramGroupOptions options{};
+        OptixProgramGroupDesc desc{};
+        desc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+        desc.hitgroup.moduleIS = intersector;
+        desc.hitgroup.entryFunctionNameIS = is;
+        desc.hitgroup.moduleCH = shadingModule;
+        desc.hitgroup.entryFunctionNameCH = ch;
+        if (ah) {
+          desc.hitgroup.moduleAH = shadingModule;
+          desc.hitgroup.entryFunctionNameAH = ah;
         }
-
         sizeof_log = sizeof(log);
         OPTIX_CHECK(optixProgramGroupCreate(state.optixContext,
-            &pgDesc,
+            &desc,
             1,
-            &pgOptions,
+            &options,
             log,
             &sizeof_log,
-            &m_hitgroupPGs[i++]));
-        if (sizeof_log > 1) {
-          reportMessage(
-              ANARI_SEVERITY_DEBUG, "PG Hitgroup Log (Triangles):\n%s", log);
-        }
-      }
+            &row[slot]));
+        if (sizeof_log > 1)
+          reportMessage(ANARI_SEVERITY_DEBUG,
+              "PG Hitgroup Log (ray %zu, slot %u):\n%s",
+              rayType,
+              slot,
+              log);
+      };
 
-      // Curves
-      {
-        OptixProgramGroupOptions pgOptions = {};
-        OptixProgramGroupDesc pgDesc = {};
-        pgDesc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-
-        pgDesc.hitgroup.moduleCH = shadingModule;
-        pgDesc.hitgroup.entryFunctionNameCH = hgn.closestHit.c_str();
-
-        if (!hgn.anyHit.empty()) {
-          pgDesc.hitgroup.moduleAH = shadingModule;
-          pgDesc.hitgroup.entryFunctionNameAH = hgn.anyHit.c_str();
-        }
-
-        pgDesc.hitgroup.moduleIS = state.intersectionModules.curveIntersector;
-        pgDesc.hitgroup.entryFunctionNameIS = nullptr;
-
-        sizeof_log = sizeof(log);
-        OPTIX_CHECK(optixProgramGroupCreate(state.optixContext,
-            &pgDesc,
-            1,
-            &pgOptions,
-            log,
-            &sizeof_log,
-            &m_hitgroupPGs[i++]));
-        if (sizeof_log > 1) {
-          reportMessage(
-              ANARI_SEVERITY_DEBUG, "PG Hitgroup Log (Curve):\n%s", log);
-        }
-      }
-
-      // Custom
-
-      {
-        OptixProgramGroupOptions pgOptions = {};
-        OptixProgramGroupDesc pgDesc = {};
-        pgDesc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-        pgDesc.hitgroup.moduleCH = shadingModule;
-        pgDesc.hitgroup.entryFunctionNameCH = hgn.closestHit.c_str();
-
-        if (!hgn.anyHit.empty()) {
-          pgDesc.hitgroup.moduleAH = shadingModule;
-          pgDesc.hitgroup.entryFunctionNameAH = hgn.anyHit.c_str();
-        }
-
-        pgDesc.hitgroup.moduleIS = state.intersectionModules.customIntersectors;
-        pgDesc.hitgroup.entryFunctionNameIS = "__intersection__";
-
-        sizeof_log = sizeof(log);
-        OPTIX_CHECK(optixProgramGroupCreate(state.optixContext,
-            &pgDesc,
-            1,
-            &pgOptions,
-            log,
-            &sizeof_log,
-            &m_hitgroupPGs[i++]));
-
-        if (sizeof_log > 1) {
-          reportMessage(
-              ANARI_SEVERITY_DEBUG, "PG Hitgroup Log (Custom):\n%s", log);
-        }
-      }
-
-      // Light proxies (ADR 0009)
-      //
-      // A dedicated slot with its own closest-hit, because a proxy has no
-      // Surface, Material or Geometry record and the shading CH dereferences
-      // all three. A renderer that does not name a proxy CH gets the inert
-      // default, and its rays never set the proxy visibility bits anyway.
-      {
-        OptixProgramGroupOptions pgOptions = {};
-        OptixProgramGroupDesc pgDesc = {};
-        pgDesc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-        pgDesc.hitgroup.moduleCH = shadingModule;
-        pgDesc.hitgroup.entryFunctionNameCH = hgn.lightProxyClosestHit.empty()
-            ? hgn.closestHit.c_str()
-            : hgn.lightProxyClosestHit.c_str();
-
-        pgDesc.hitgroup.moduleIS = state.intersectionModules.customIntersectors;
-        pgDesc.hitgroup.entryFunctionNameIS = "__intersection__lightProxy";
-
-        sizeof_log = sizeof(log);
-        OPTIX_CHECK(optixProgramGroupCreate(state.optixContext,
-            &pgDesc,
-            1,
-            &pgOptions,
-            log,
-            &sizeof_log,
-            &m_hitgroupPGs[i++]));
-
-        if (sizeof_log > 1) {
-          reportMessage(
-              ANARI_SEVERITY_DEBUG, "PG Hitgroup Log (Light Proxy):\n%s", log);
-        }
-      }
+      const char *ch = names.closestHit.c_str();
+      const char *ah = names.anyHit.empty() ? nullptr : names.anyHit.c_str();
+      auto custom = state.intersectionModules.customIntersectors;
+      makeGroup(SBT_TRIANGLE_OFFSET, nullptr, nullptr, ch, ah);
+      makeGroup(SBT_CURVE_OFFSET,
+          state.intersectionModules.curveIntersector,
+          nullptr,
+          ch,
+          ah);
+      makeGroup(SBT_CUSTOM_OFFSET, custom, "__intersection__geometry", ch, ah);
+      makeGroup(SBT_VOLUME_OFFSET, custom, "__intersection__volume", ch, ah);
+      // A proxy has no surface/material; only renderers with a proxy CH may
+      // include its visibility bits. Proxies never run the surface any-hit.
+      makeGroup(SBT_LIGHT_PROXY_OFFSET,
+          custom,
+          "__intersection__lightProxy",
+          names.lightProxyClosestHit.empty()
+              ? ch
+              : names.lightProxyClosestHit.c_str(),
+          nullptr);
     }
   }
 

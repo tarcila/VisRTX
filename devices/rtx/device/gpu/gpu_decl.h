@@ -31,7 +31,7 @@
 
 #pragma once
 
-#include <cstdint>
+#include "sbt.h"
 
 #ifdef __CUDACC__
 #define VISRTX_HOST_DEVICE inline __host__ __device__
@@ -48,16 +48,6 @@
 #define VISRTX_CALLABLE extern "C"
 #endif
 
-#define NUM_SBT_PRIMITIVE_INTERSECTOR_ENTRIES 4
-#define SBT_TRIANGLE_OFFSET 0
-#define SBT_CURVE_OFFSET 1
-#define SBT_CUSTOM_OFFSET 2
-// Analytic area-light proxies (ADR 0009). A dedicated slot, not a case inside
-// the custom intersector, so proxies get their own closest-hit program: the
-// shared one dereferences a hit's material/geometry/surface-instance records
-// and a proxy has none of the three.
-#define SBT_LIGHT_PROXY_OFFSET 3
-
 // OptiX instance visibility masks (ADR 0009).
 //
 // These make "which rays can see a light proxy" a property of the trace call
@@ -69,6 +59,7 @@
 // scene nor shadow itself. This is a mask exclusion rather than a distance trim
 // because the proxy is not real occluding geometry.
 constexpr uint32_t VISRTX_MASK_GEOMETRY = 1u;
+constexpr uint32_t VISRTX_MASK_VOLUME = 8u;
 // Proxy of a light with visible=true: reachable by camera rays.
 constexpr uint32_t VISRTX_MASK_LIGHT_PROXY_VISIBLE = 2u;
 // Proxy of a light with visible=false: hidden from camera rays, but still

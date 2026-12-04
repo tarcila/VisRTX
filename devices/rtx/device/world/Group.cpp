@@ -93,26 +93,37 @@ bool Group::getProperty(const std::string_view &name,
 
 void Group::commitParameters()
 {
-  m_surfaceData = getParamObject<ObjectArray>("surface");
-  m_volumeData = getParamObject<ObjectArray>("volume");
-  m_lightData = getParamObject<ObjectArray>("light");
+  auto bind = [&](const char *name, auto &array, auto &built) {
+    auto *next = getParamObject<ObjectArray>(name);
+    if (next != array.get()) {
+      built = 0;
+      array = next;
+    }
+  };
+  bind("surface", m_surfaceData, m_objectUpdates.lastSurfaceBVHBuilt);
+  bind("volume", m_volumeData, m_objectUpdates.lastVolumeBVHBuilt);
+  bind("light", m_lightData, m_objectUpdates.lastLightRebuild);
 }
 
 void Group::finalize()
 {
-  m_objectUpdates.lastSurfaceBVHBuilt = 0;
-  m_objectUpdates.lastVolumeBVHBuilt = 0;
-  m_objectUpdates.lastLightRebuild = 0;
+  // An observed array can change in place (unmap or begin/end commit).
+  auto invalidate = [](auto &array, auto &built) {
+    if (array && array->lastDataModified() > built)
+      built = 0;
+  };
+  invalidate(m_surfaceData, m_objectUpdates.lastSurfaceBVHBuilt);
+  invalidate(m_volumeData, m_objectUpdates.lastVolumeBVHBuilt);
+  invalidate(m_lightData, m_objectUpdates.lastLightRebuild);
 }
 
 void Group::markFinalized()
 {
   Object::markFinalized();
-  auto &updates = deviceState()->objectUpdates;
-  const auto now = helium::newTimeStamp();
-  updates.lastSurfaceBLASChange = now;
-  updates.lastVolumeBLASChange = now;
-  updates.lastLightSetChange = now;
+  // Membership is local. Wake worlds to check their groups without making
+  // every other group's unchanged GAS dirty. Geometry/field edits still use
+  // the independent device-wide BLAS change timestamps.
+  deviceState()->objectUpdates.lastTLASChange = helium::newTimeStamp();
 }
 
 OptixTraversableHandle Group::optixTraversableTriangle() const
@@ -154,10 +165,9 @@ Span<DeviceObjectIndex> Group::surfaceUserGPUIndices() const
       m_surfacesUser.size());
 }
 
-Span<DeviceObjectIndex> Group::volumeGPUIndices() const
+const VolumeBindingGPUData *Group::volumeBindings() const
 {
-  return make_Span(
-      (const DeviceObjectIndex *)m_volumeObjectIndices.ptr(), m_volumes.size());
+  return m_volumeBindings.dataDevice();
 }
 
 bool Group::containsTriangleGeometry() const
@@ -337,7 +347,14 @@ bool Group::rebuildVolumeBVH()
     return false;
   }
 
-  buildVolumeGPUData();
+  const auto error = deviceState()->preparationStream.upload(m_volumeBindings);
+  if (error != cudaSuccess) {
+    m_volumeBuildFailed = true;
+    reportMessage(ANARI_SEVERITY_ERROR,
+        "volume binding upload failed: %s",
+        cudaGetErrorString(error));
+    return false;
+  }
 
   m_objectUpdates.lastVolumeBVHBuilt = helium::newTimeStamp();
   return true;
@@ -388,12 +405,14 @@ void Group::partitionValidGeometriesByType()
 void Group::partitionValidVolumes()
 {
   m_volumes.clear();
-  if (!m_volumeData)
+  const size_t count = m_volumeData ? m_volumeData->totalSize() : 0;
+  m_volumeBindings.resize(count, false);
+  if (count == 0)
     return;
 
-  auto volumes = make_Span(
-      (Volume **)m_volumeData->handlesBegin(), m_volumeData->totalSize());
-  for (auto v : volumes) {
+  auto **volumes = m_volumeData->handlesBegin(false);
+  for (size_t slot = 0; slot < count; ++slot) {
+    auto *v = static_cast<Volume *>(volumes[slot]);
     if (!(v && v->isValid() && v->isVisible())) {
       if (v && !v->isValid()) {
         reportMessage(ANARI_SEVERITY_WARNING,
@@ -402,8 +421,11 @@ void Group::partitionValidVolumes()
       }
       continue;
     }
+    m_volumeBindings.dataHost()[m_volumes.size()] = {
+        v->index(), uint32_t(slot)};
     m_volumes.push_back(v);
   }
+  m_volumeBindings.resize(m_volumes.size(), false);
 }
 
 void Group::partitionValidLights()
@@ -461,15 +483,6 @@ void Group::buildSurfaceGPUData()
     m_surfaceUserObjectIndices.upload(tmp);
   } else
     m_surfaceUserObjectIndices.reset();
-}
-
-void Group::buildVolumeGPUData()
-{
-  std::vector<DeviceObjectIndex> tmp(m_volumes.size());
-  std::transform(m_volumes.begin(), m_volumes.end(), tmp.begin(), [](auto v) {
-    return v->index();
-  });
-  m_volumeObjectIndices.upload(tmp);
 }
 
 void Group::buildLightGPUData()

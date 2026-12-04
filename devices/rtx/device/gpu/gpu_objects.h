@@ -864,12 +864,31 @@ struct InstanceSurfaceGPUData
   uint32_t localArrayId; // offset inside an instance with a transform arrays
 };
 
+struct VolumeOccurrenceKey
+{
+  uint32_t placement, binding;
+};
+
+VISRTX_HOST_DEVICE constexpr bool operator<(
+    VolumeOccurrenceKey a, VolumeOccurrenceKey b)
+{
+  return a.placement < b.placement
+      || (a.placement == b.placement && a.binding < b.binding);
+}
+
+struct VolumeBindingGPUData
+{
+  DeviceObjectIndex volume;
+  uint32_t binding;
+};
+
 struct InstanceVolumeGPUData
 {
   mat3x4 objectToWorld;
   mat3x4 worldToObject;
 
-  const DeviceObjectIndex *volumes;
+  const VolumeBindingGPUData *bindings; // indexed by GAS build input
+  uint32_t placement; // logical (instance, transform) ordinal in this world
   uint32_t id;
 };
 
@@ -920,16 +939,15 @@ struct VolumeEmitterGPUData
 
 struct WorldGPUData
 {
+  OptixTraversableHandle worldTraversable;
   const InstanceSurfaceGPUData *surfaceInstances;
   size_t numSurfaceInstances;
-  OptixTraversableHandle surfacesTraversable;
 
   const InstanceVolumeGPUData *volumeInstances;
   size_t numVolumeInstances;
   const VolumeEmitterGPUData *volumeEmitters;
   size_t numVolumeEmitters;
   bool hasUnregisteredVolumeEmitter;
-  OptixTraversableHandle volumesTraversable;
 
   const InstanceLightGPUData *lightInstances;
   size_t numLightInstances;

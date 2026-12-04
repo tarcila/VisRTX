@@ -129,9 +129,7 @@ bool World::getProperty(const std::string_view &name,
     }
     if (preparationFailed())
       return false;
-    auto bounds = m_surfaceBounds;
-    bounds.extend(m_volumeBounds);
-    std::memcpy(ptr, &bounds, sizeof(bounds));
+    std::memcpy(ptr, &m_worldBounds, sizeof(m_worldBounds));
     return true;
   }
 
@@ -234,14 +232,13 @@ WorldGPUData World::gpuData() const
 
   retval.surfaceInstances = m_instanceSurfaceGPUData.dataDevice();
   retval.numSurfaceInstances = m_instanceSurfaceGPUData.size();
-  retval.surfacesTraversable = m_traversableSurfaces;
+  retval.worldTraversable = m_worldTraversable;
 
   retval.volumeEmitters = m_volumeEmitters.dataDevice();
   retval.numVolumeEmitters = m_volumeEmitters.size();
   retval.hasUnregisteredVolumeEmitter = m_hasUnregisteredVolumeEmitter;
   retval.volumeInstances = m_instanceVolumeGPUData.dataDevice();
   retval.numVolumeInstances = m_instanceVolumeGPUData.size();
-  retval.volumesTraversable = m_traversableVolumes;
 
   retval.lightInstances = m_instanceLightGPUData.dataDevice();
   retval.numLightInstances = m_instanceLightGPUData.size();
@@ -283,13 +280,17 @@ void World::rebuildWorld()
 
   const auto &updates = state.objectUpdates;
   const auto lastCheck = m_objectUpdates.lastBLASCheck;
-  if (updates.lastSurfaceBLASChange >= lastCheck
+  if (updates.lastTLASChange >= lastCheck
+      || updates.lastSurfaceBLASChange >= lastCheck
       || updates.lastVolumeBLASChange >= lastCheck
       || updates.lastLightSetChange >= lastCheck) {
-    m_objectUpdates.lastTLASBuild = 0; // BLAS changed, so need to build TLAS
+    m_worldTraversable = {}; // a child handle may change, even on failure
+    m_objectUpdates.lastTLASBuild = 0;
     if (!rebuildBLASs())
       return;
   } else if (preparationFailed()) {
+    m_worldTraversable = {};
+    m_objectUpdates.lastTLASBuild = 0;
     // No step ran to report a result, so ask. A failure can outlast the BLAS
     // check: area data collected for a Geometry Light fails its geometry after
     // the check advanced, and a group shared with another owner can fail there.
@@ -297,51 +298,37 @@ void World::rebuildWorld()
   }
 
   if (m_objectUpdates.lastTLASBuild <= state.objectUpdates.lastTLASChange) {
-    m_surfaceBounds = box3();
-    m_volumeBounds = box3();
-    m_illuminatedBounds = box3();
-    m_traversableSurfaces = {};
-    m_traversableVolumes = {};
-
-    // Light instances and their proxies must exist BEFORE the surfaces TLAS is
-    // populated: the proxy BLAS is instanced into that TLAS. Their Pick Power
-    // is deliberately NOT computed here -- it is scaled by the scene radius,
-    // which only exists once the TLAS has been built. See buildLightPickCdf().
+    m_worldTraversable = {};
+    m_worldBounds = {};
+    m_illuminatedBounds = {};
+    buildInstanceGPUData();
     if (!buildInstanceLightGPUData() || !buildLightProxies()
         || !populateOptixInstances())
       return;
+
+    // Keep the handle private until bounds, light weights and every tracing
+    // record are ready. No partially rebuilt scene is published on failure.
+    OptixTraversableHandle built{};
+    if (m_optixInstances.empty())
+      m_bvhWorld.reset();
+    // Keep the surface-only build diagnostic used by preprocessing controls.
+    const char *content = m_instanceVolumeGPUData.empty()
+        ? "surface"
+        : (m_instanceSurfaceGPUData.empty() && !m_traversableLightProxies
+                  ? "volume"
+                  : "mixed");
     reportMessage(ANARI_SEVERITY_DEBUG,
-        "visrtx::World building surface BVH over %zu instances",
-        m_optixSurfaceInstances.size());
-    if (!buildOptixBVH(createOBI(m_optixSurfaceInstances),
-            m_bvhSurfaces,
-            m_traversableSurfaces,
-            m_surfaceBounds,
+        "visrtx::World building %s BVH over %zu instances (world TLAS)",
+        content,
+        m_optixInstances.size());
+    if (!buildOptixBVH(createOBI(m_optixInstances),
+            m_bvhWorld,
+            built,
+            m_worldBounds,
             this)) {
       m_bvhBuildFailed = true;
       return;
     }
-    reportMessage(
-        ANARI_SEVERITY_DEBUG, "visrtx::World building surface gpu data");
-    buildInstanceSurfaceGPUData();
-
-    reportMessage(ANARI_SEVERITY_DEBUG,
-        "visrtx::World building volume BVH over %zu instances",
-        m_optixVolumeInstances.size());
-    if (!buildOptixBVH(createOBI(m_optixVolumeInstances),
-            m_bvhVolumes,
-            m_traversableVolumes,
-            m_volumeBounds,
-            this)) {
-      m_bvhBuildFailed = true;
-      return;
-    }
-    reportMessage(
-        ANARI_SEVERITY_DEBUG, "visrtx::World building volume gpu data");
-    buildInstanceVolumeGPUData();
-
-    // Both TLASs have reported their bounds, so the extent of the illuminated
-    // scene can be resolved and the infinite lights weighted against it.
     if (!buildIlluminatedBounds())
       return;
     buildLightPickCdf();
@@ -361,54 +348,42 @@ void World::rebuildWorld()
         "visrtx::World finished building world over %zu instances",
         m_instances.size());
 
+    m_worldTraversable = built;
     m_objectUpdates.lastTLASBuild = helium::newTimeStamp();
   }
 }
 
+void World::buildInstanceGPUData()
+{
+  size_t surfaces = 0, volumes = 0;
+  for (const auto *inst : m_instances) {
+    const auto *group = inst->group();
+    const size_t n = inst->numTransforms();
+    surfaces += n
+        * (group->containsTriangleGeometry() + group->containsCurveGeometry()
+            + group->containsUserGeometry());
+    if (group->containsVolumes())
+      volumes += n;
+  }
+  buildInstanceSurfaceGPUData(surfaces);
+  buildInstanceVolumeGPUData(volumes);
+}
+
 bool World::populateOptixInstances()
 {
-  m_numTriangleInstances = 0;
-  m_numCurveInstances = 0;
-  m_numUserInstances = 0;
-  m_numVolumeInstances = 0;
-
-  std::for_each(m_instances.begin(), m_instances.end(), [&](auto *inst) {
-    const auto *group = inst->group();
-    const size_t numTransforms = inst->numTransforms();
-    if (group->containsTriangleGeometry())
-      m_numTriangleInstances += numTransforms;
-    if (group->containsCurveGeometry())
-      m_numCurveInstances += numTransforms;
-    if (group->containsUserGeometry())
-      m_numUserInstances += numTransforms;
-    if (group->containsVolumes())
-      m_numVolumeInstances += numTransforms;
-  });
-
-  // The light-proxy BLAS rides in the surfaces TLAS as ONE extra instance,
-  // behind a visibility mask (ADR 0009). It is deliberately not a surface
-  // instance: buildInstanceSurfaceGPUData's array and its cursor invariant stay
-  // exactly as they were.
-  const bool hasLightProxies = m_traversableLightProxies != 0;
-
-  m_numGeometrySurfaceInstances =
-      m_numTriangleInstances + m_numCurveInstances + m_numUserInstances;
-
-  m_optixSurfaceInstances.resize(
-      m_numGeometrySurfaceInstances + (hasLightProxies ? 1 : 0), false);
-  m_optixVolumeInstances.resize(m_numVolumeInstances, false);
-
+  const size_t content =
+      m_instanceSurfaceGPUData.size() + m_instanceVolumeGPUData.size();
+  m_optixInstances.resize(content + (m_traversableLightProxies ? 1 : 0), false);
   auto prepInstance = [](auto &i,
-                          int instID,
+                          uint32_t instID,
                           size_t t,
                           auto handle,
-                          int sbtOffset) -> OptixInstance {
+                          uint32_t sbtOffset) -> OptixInstance {
     OptixInstance inst{};
 
     mat3x4 xfm = glm::transpose(i->xfm(t));
     std::memcpy(inst.transform, &xfm, sizeof(xfm));
 
-    auto *group = i->group();
     inst.traversableHandle = handle;
     inst.flags = OPTIX_INSTANCE_FLAG_NONE;
     inst.instanceId = instID;
@@ -418,64 +393,65 @@ bool World::populateOptixInstances()
     return inst;
   };
 
-  int instID = 0;
-  int instVolID = 0;
-  std::for_each(m_instances.begin(), m_instances.end(), [&](auto *inst) {
+  size_t next = 0;
+  uint32_t surface = 0, volume = 0;
+  auto *records = m_optixInstances.dataHost();
+  for (auto *inst : m_instances) {
     const auto *group = inst->group();
-    auto *osi = m_optixSurfaceInstances.dataHost();
-    auto *ovi = m_optixVolumeInstances.dataHost();
-    for (size_t t = 0; t < inst->numTransforms(); t++) {
-      if (group->containsTriangleGeometry()) {
-        osi[instID] = prepInstance(inst,
-            instID,
+    for (size_t t = 0; t < inst->numTransforms(); ++t) {
+      if (group->containsTriangleGeometry())
+        records[next++] = prepInstance(inst,
+            surface++,
             t,
             group->optixTraversableTriangle(),
             SBT_TRIANGLE_OFFSET);
-        instID++;
-      }
-      if (group->containsCurveGeometry()) {
-        osi[instID] = prepInstance(
-            inst, instID, t, group->optixTraversableCurve(), SBT_CURVE_OFFSET);
-        instID++;
-      }
-      if (group->containsUserGeometry()) {
-        osi[instID] = prepInstance(
-            inst, instID, t, group->optixTraversableUser(), SBT_CUSTOM_OFFSET);
-        instID++;
-      }
+      if (group->containsCurveGeometry())
+        records[next++] = prepInstance(inst,
+            surface++,
+            t,
+            group->optixTraversableCurve(),
+            SBT_CURVE_OFFSET);
+      if (group->containsUserGeometry())
+        records[next++] = prepInstance(inst,
+            surface++,
+            t,
+            group->optixTraversableUser(),
+            SBT_CUSTOM_OFFSET);
       if (group->containsVolumes()) {
-        ovi[instVolID] = prepInstance(inst,
-            instVolID,
+        auto &record = records[next++];
+        record = prepInstance(inst,
+            volume++,
             t,
             group->optixTraversableVolume(),
-            SBT_CUSTOM_OFFSET);
-        instVolID++;
+            SBT_VOLUME_OFFSET);
+        record.visibilityMask = VISRTX_MASK_VOLUME;
       }
     }
-  });
-
-  if (hasLightProxies) {
+  }
+  assert(next == content && surface == m_instanceSurfaceGPUData.size()
+      && volume == m_instanceVolumeGPUData.size());
+  if (m_traversableLightProxies) {
     // One instance covering the whole proxy BLAS. Identity transform: proxy
     // AABBs were built in world space already, since each proxy carries its own
     // light's instance transform.
     //
     // The mask is the union of both proxy bits. Per-light `visible` is resolved
     // per primitive at intersection time rather than by splitting the BLAS in
-    // two: toggling `visible` then never rebuilds an acceleration structure.
-    OptixInstance &proxyInstance = m_optixSurfaceInstances.dataHost()[instID];
+    // two: changing visibility does not change the proxy GAS.
+    OptixInstance &proxyInstance = records[next++];
     proxyInstance = OptixInstance{};
     const mat3x4 identity = glm::transpose(mat4(1.f));
     std::memcpy(proxyInstance.transform, &identity, sizeof(identity));
     proxyInstance.traversableHandle = m_traversableLightProxies;
     proxyInstance.flags = OPTIX_INSTANCE_FLAG_NONE;
-    proxyInstance.instanceId = instID;
+    proxyInstance.instanceId = 0; // proxy lookup uses primitive index
     proxyInstance.sbtOffset = SBT_LIGHT_PROXY_OFFSET;
     proxyInstance.visibilityMask =
         VISRTX_MASK_LIGHT_PROXY_VISIBLE | VISRTX_MASK_LIGHT_PROXY_HIDDEN;
-    instID++;
   }
 
-  return uploadArrays(m_optixSurfaceInstances, m_optixVolumeInstances);
+  assert(next == m_optixInstances.size());
+  return uploadArrays(m_optixInstances);
 }
 
 bool World::rebuildBLASs()
@@ -501,10 +477,9 @@ bool World::rebuildBLASs()
   return rebuilt;
 }
 
-void World::buildInstanceSurfaceGPUData()
+void World::buildInstanceSurfaceGPUData(size_t count)
 {
-  m_instanceSurfaceGPUData.resize(
-      m_numTriangleInstances + m_numCurveInstances + m_numUserInstances, false);
+  m_instanceSurfaceGPUData.resize(count, false);
 
   auto makeInstanceGPUData = [](const DeviceObjectIndex *s,
                                  const UniformAttributes &ua,
@@ -600,9 +575,10 @@ void World::buildInstanceSurfaceGPUData()
   // Published with the other tracing records at the end of rebuildWorld().
 }
 
-void World::buildInstanceVolumeGPUData()
+void World::buildInstanceVolumeGPUData(size_t count)
 {
-  m_instanceVolumeGPUData.resize(m_numVolumeInstances, false);
+  m_instanceVolumeGPUData.resize(count, false);
+  uint32_t placement = 0;
   std::vector<VolumeEmitterGPUData> emitters;
   m_hasUnregisteredVolumeEmitter = false;
 
@@ -610,7 +586,7 @@ void World::buildInstanceVolumeGPUData()
   std::for_each(m_instances.begin(), m_instances.end(), [&](auto *inst) {
     auto *group = inst->group();
     auto *vd = m_instanceVolumeGPUData.dataHost();
-    for (size_t t = 0; t < inst->numTransforms(); t++) {
+    for (size_t t = 0; t < inst->numTransforms(); ++t, ++placement) {
       auto id = inst->userID(t);
       if (!group->containsVolumes())
         continue;
@@ -623,7 +599,8 @@ void World::buildInstanceVolumeGPUData()
       InstanceVolumeGPUData g;
       g.objectToWorld = o2w;
       g.worldToObject = w2o;
-      g.volumes = group->volumeGPUIndices().data();
+      g.placement = placement;
+      g.bindings = group->volumeBindings();
       g.id = id;
 #ifdef USE_MDL
       bool finiteInverse = true;
@@ -852,53 +829,23 @@ bool World::buildInstanceLightGPUData()
 
 bool World::buildIlluminatedBounds()
 {
-  // What a DIRECTIONAL or HDRI light shines on. Both estimate their Pick Power
-  // as irradiance times the cross-section of the scene, so the extent they are
-  // measured against must be the lit scene -- a light is not part of what it
-  // lights. Letting a proxy in means one light's placement changes another
-  // light's sampling weight, and its own.
-  //
-  // m_surfaceBounds cannot answer this: it comes back from optixAccelBuild as
-  // ONE AABB over every instance in the surfaces TLAS, proxy included, with no
-  // per-instance breakdown to remove. Subtracting the proxies' own AABBs is
-  // not an option either -- box subtraction is only well defined when the
-  // boxes are disjoint along an axis, so it silently returns garbage for a
-  // light inside or overlapping the geometry.
-  //
-  // So the geometry extent is measured the one way OptiX will report it: by
-  // building over the geometry instances alone and keeping only the bounds.
-  // The proxy instance is appended LAST (populateOptixInstances), so this is a
-  // prefix of the array the real build already uses -- no second buffer, no
-  // reordering, and no BLAS refit, since the inputs are instances whose
-  // acceleration structures are already built.
-  if (m_numGeometrySurfaceInstances == m_optixSurfaceInstances.size()) {
-    // No proxy instance: the TLAS already covers geometry only.
-    m_illuminatedBounds = m_surfaceBounds;
-    m_illuminatedBounds.extend(m_volumeBounds);
+  // The published bounds include proxies. OptiX reports one union box; a
+  // proxy overlapping the lit scene cannot be subtracted from it. Measure
+  // just the non-proxy prefix when needed; discard its handle immediately.
+  if (!m_traversableLightProxies) {
+    m_illuminatedBounds = m_worldBounds;
     return true;
   }
-
-  reportMessage(ANARI_SEVERITY_DEBUG,
-      "visrtx::World measuring illuminated bounds over %zu geometry instances",
-      m_numGeometrySurfaceInstances);
-
-  // Discarded immediately; only `bounds` is wanted. Scoped so the scratch BVH
-  // is released as soon as it has been measured.
-  DeviceBuffer geometryBvh;
-  OptixTraversableHandle geometryTraversable{};
-  box3 geometryBounds;
-  if (!buildOptixBVH(
-          createOBI(m_optixSurfaceInstances, m_numGeometrySurfaceInstances),
-          geometryBvh,
-          geometryTraversable,
-          geometryBounds,
+  DeviceBuffer boundsOnlyBvh;
+  OptixTraversableHandle discarded{};
+  if (!buildOptixBVH(createOBI(m_optixInstances, m_optixInstances.size() - 1),
+          boundsOnlyBvh,
+          discarded,
+          m_illuminatedBounds,
           this)) {
     m_bvhBuildFailed = true;
     return false;
   }
-
-  m_illuminatedBounds = geometryBounds;
-  m_illuminatedBounds.extend(m_volumeBounds);
   return true;
 }
 
@@ -908,7 +855,7 @@ void World::buildLightPickCdf()
 
   // Bounding-sphere radius over the illuminated scene, sizing the infinite
   // lights' Pick Power. This runs after the BVH builds rather than alongside
-  // the light instances because the surfaces TLAS now contains the light-proxy
+  // the light instances because the world TLAS contains the light-proxy
   // BLAS: the instance array has to be built BEFORE it, while the bounds come
   // OUT of it.
   //
@@ -995,10 +942,6 @@ bool World::buildLightProxies()
   //
   // No light-pick entry is added here. A rect/ring light contributes exactly
   // one pick entry, created by appendLight, shared by NEE and the hit deposit.
-  m_lightProxyGPUData.resize(0);
-  m_lightProxyAabbs.resize(0);
-  m_traversableLightProxies = {};
-
   std::vector<LightProxyGPUData> proxies;
   std::vector<OptixAabb> aabbs;
 
@@ -1085,17 +1028,32 @@ bool World::buildLightProxies()
         "instances) -- area lights will not be directly visible",
         lightInstanceCursor,
         m_instanceLightGPUData.size());
-    return true;
+    proxies.clear();
   }
 
-  if (proxies.empty())
+  if (proxies.empty()) {
+    m_traversableLightProxies = {};
+    m_bvhLightProxies.reset();
+    m_lightProxyAabbs.clear();
+    m_lightProxyGPUData.clear();
     return true;
+  }
 
   // Tracing records (including hasAreaProxy) are uploaded once after the TLAS
   // build; only the proxy AABBs are needed by the BLAS below.
   m_lightProxyGPUData.resize(proxies.size(), false);
   std::copy(proxies.begin(), proxies.end(), m_lightProxyGPUData.dataHost());
 
+  // The GAS indexes proxy slots. Changes to light visibility, radiance or
+  // other groups need new tracing records, but not new AABBs.
+  if (m_traversableLightProxies && m_lightProxyAabbs.size() == aabbs.size()
+      && std::memcmp(m_lightProxyAabbs.dataHost(),
+             aabbs.data(),
+             aabbs.size() * sizeof(OptixAabb))
+          == 0)
+    return true;
+
+  m_traversableLightProxies = {};
   m_lightProxyAabbs.resize(aabbs.size(), false);
   std::copy(aabbs.begin(), aabbs.end(), m_lightProxyAabbs.dataHost());
   if (!uploadArrays(m_lightProxyAabbs))

@@ -106,6 +106,16 @@ target_link_libraries(TestArrayMapping PRIVATE CUDA::cudart)
 make_test(TestEvictGPUArray)
 make_test(TestMultiThreadedObjectCreation)
 make_test(TestSpheres)
+make_test(TestWorldTraceMasks)
+# Inspect the private records published with a frame, using the build's layout.
+target_compile_definitions(TestWorldTraceMasks PRIVATE
+  $<TARGET_PROPERTY:anari_library_visrtx,COMPILE_DEFINITIONS>)
+target_include_directories(TestWorldTraceMasks PRIVATE
+  $<TARGET_PROPERTY:anari_library_visrtx,INCLUDE_DIRECTORIES>)
+target_link_libraries(TestWorldTraceMasks PRIVATE
+  CUDA::cudart visrtx::glm nonstd::scope-lite)
+set_tests_properties(TestWorldTraceMasks PROPERTIES ENVIRONMENT
+  "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:anari_library_visrtx>:$ENV{LD_LIBRARY_PATH}")
 make_test(TestFrameChannelTypes)
 make_test(TestCylinderCaps)
 make_test(TestConeApex)

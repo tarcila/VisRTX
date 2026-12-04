@@ -45,7 +45,7 @@ VISRTX_DEVICE void launchRay(ScreenSample &ss,
     uint32_t optixFlags,
     uint32_t visibilityMask)
 {
-  uint32_t bvhSelection = tracingSurfaces;
+  uint32_t surfacePayload = tracingSurfaces;
 
   uint32_t u0, u1;
   packPointer(&ss, u0, u1);
@@ -53,11 +53,7 @@ VISRTX_DEVICE void launchRay(ScreenSample &ss,
   uint32_t u2, u3;
   packPointer(dataPtr, u2, u3);
 
-  OptixTraversableHandle traversable = tracingSurfaces
-      ? ss.frameData->world.surfacesTraversable
-      : ss.frameData->world.volumesTraversable;
-
-  optixTrace(traversable,
+  optixTrace(ss.frameData->world.worldTraversable,
       (::float3 &)r.org,
       (::float3 &)r.dir,
       r.t.lower,
@@ -72,7 +68,7 @@ VISRTX_DEVICE void launchRay(ScreenSample &ss,
       u1,
       u2,
       u3,
-      bvhSelection);
+      surfacePayload);
 }
 
 } // namespace detail
@@ -125,9 +121,8 @@ VISRTX_DEVICE void intersectVolume(ScreenSample &ss,
     void *dataPtr = nullptr,
     uint32_t optixFlags = OPTIX_RAY_FLAG_DISABLE_ANYHIT)
 {
-  // Volumes live in their own traversable with no light proxies in it.
   detail::launchRay(
-      ss, r, rayType, false, dataPtr, optixFlags, VISRTX_MASK_GEOMETRY);
+      ss, r, rayType, false, dataPtr, optixFlags, VISRTX_MASK_VOLUME);
 }
 
 // Apply a cutting plane to a ray.

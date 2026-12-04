@@ -70,8 +70,9 @@ struct World : public Object
   bool uploadArrays(Arrays &...arrays);
   bool populateOptixInstances();
   bool rebuildBLASs();
-  void buildInstanceSurfaceGPUData();
-  void buildInstanceVolumeGPUData();
+  void buildInstanceGPUData();
+  void buildInstanceSurfaceGPUData(size_t count);
+  void buildInstanceVolumeGPUData(size_t count);
   bool buildInstanceLightGPUData();
   // Power-proportional Light Pick over the light instances buildInstanceLight-
   // GPUData laid out. Split from it because the Pick Power of an infinite light
@@ -90,7 +91,6 @@ struct World : public Object
   // False when a geometry whose emitting area it asked for failed.
   bool synthesizeGeometryLights();
   size_t countGeometryLights(Group *group) const;
-  void cleanup();
 
   helium::ChangeObserverPtr<ObjectArray> m_zeroSurfaceData;
   helium::ChangeObserverPtr<ObjectArray> m_zeroVolumeData;
@@ -102,18 +102,9 @@ struct World : public Object
   helium::IntrusivePtr<Group> m_zeroGroup;
   helium::IntrusivePtr<Instance> m_zeroInstance;
 
-  size_t m_numTriangleInstances{0};
-  size_t m_numCurveInstances{0};
-  size_t m_numUserInstances{0};
-  size_t m_numVolumeInstances{0};
-
   bool m_bvhBuildFailed{false};
-  box3 m_surfaceBounds;
-  box3 m_volumeBounds;
-  // m_surfaceBounds minus the light-proxy instance, unioned with the volumes.
-  // This -- not m_surfaceBounds -- is what sizes the infinite lights, so that a
-  // light cannot grow the scene it illuminates. See buildIlluminatedBounds().
-  box3 m_illuminatedBounds;
+  box3 m_worldBounds;
+  box3 m_illuminatedBounds; // excludes light proxies
 
   struct ObjectUpdates
   {
@@ -121,23 +112,11 @@ struct World : public Object
     helium::TimeStamp lastBLASCheck{0};
   } m_objectUpdates;
 
-  // Surfaces //
-
-  OptixTraversableHandle m_traversableSurfaces{};
-  DeviceBuffer m_bvhSurfaces;
-  HostDeviceArray<OptixInstance> m_optixSurfaceInstances;
-  // How many leading entries of m_optixSurfaceInstances are real geometry. The
-  // light-proxy instance, when there is one, is the single entry past this.
-  size_t m_numGeometrySurfaceInstances{0};
+  OptixTraversableHandle m_worldTraversable{};
+  DeviceBuffer m_bvhWorld;
+  HostDeviceArray<OptixInstance> m_optixInstances;
 
   HostDeviceArray<InstanceSurfaceGPUData> m_instanceSurfaceGPUData;
-
-  // Volumes //
-
-  OptixTraversableHandle m_traversableVolumes{};
-  DeviceBuffer m_bvhVolumes;
-  HostDeviceArray<OptixInstance> m_optixVolumeInstances;
-
   HostDeviceArray<InstanceVolumeGPUData> m_instanceVolumeGPUData;
   HostDeviceArray<VolumeEmitterGPUData> m_volumeEmitters;
   bool m_hasUnregisteredVolumeEmitter{false};
@@ -153,7 +132,7 @@ struct World : public Object
 
   // Analytic area-light proxies (ADR 0009): traceable stand-ins for the rect
   // and ring entries of m_instanceLightGPUData, in their own BLAS instanced
-  // into the surfaces TLAS behind a visibility mask. They are NOT surface
+  // into the world TLAS behind a visibility mask. They are NOT surface
   // instances and add NO light-pick entries.
   HostDeviceArray<LightProxyGPUData> m_lightProxyGPUData;
   HostDeviceArray<OptixAabb> m_lightProxyAabbs;
