@@ -43,6 +43,11 @@ struct AppearanceOutput
   uint64_t state{}, increment{}, expectedState{};
   float phase{};
 };
+struct SecondaryOutput
+{
+  visrtx::vec3 factor;
+  bool expectedDraws;
+};
 struct Params
 {
   OptixTraversableHandle world;
@@ -59,12 +64,16 @@ struct Params
   AppearanceOutput *appearance;
   bool legacy;
   unsigned draws;
+  SecondaryOutput *secondary;
+  bool opaque, ao;
 };
 } // namespace probe
 
 #ifdef __CUDACC__
+#include "gpu/computeAO.h"
 #include "gpu/populateHit.h"
 #include "gpu/qualityEvent.h"
+#include "gpu/renderer/shadowTransmittance.h"
 #include "gpu/volumeAppearance.h"
 #include "gpu/volumeIntervals.h"
 
@@ -75,6 +84,43 @@ extern "C" __constant__ Params probeParams;
 VISRTX_GLOBAL void __closesthit__legacyVolume()
 {
   ray::populateVolumeHit(ray::rayData<VolumeHit>());
+}
+
+// A triangle with prescribed RGB transmission isolates the shadow factor
+// from the surface BSDF, light selection and camera accumulation.
+VISRTX_GLOBAL void __anyhit__probeBlocker()
+{
+  auto &t = ray::rayData<vec3>();
+  t *= probeParams.opaque ? vec3(0) : vec3(.8f, .5f, .25f);
+  optixIgnoreIntersection();
+}
+
+VISRTX_GLOBAL void __raygen__secondaryProbe()
+{
+  unsigned i = optixGetLaunchIndex().x;
+  ScreenSample ss{};
+  ss.frameData = probeParams.frame;
+  ss.shadowContribWeight = .25f;
+  pcg_init(&ss.rs, i, 29);
+  Ray r{{.25f, .25f, 0}, {0, 0, 1}, {0, probeParams.limit}};
+  auto &out = probeParams.secondary[i];
+  if (probeParams.ao) {
+    SurfaceHit hit{};
+    hit.hitpoint = r.org;
+    hit.epsilon = 1.e-5f;
+    hit.Ng = hit.Ns = r.dir;
+    out.factor =
+        vec3(computeAO(ss, r, hit, 10.f, 128, &surfaceShadowOcclusion));
+  } else {
+    auto expected = ss.rs;
+    out.factor = probeParams.quality ? qualityShadowTransmittance(ss, r)
+                                     : interactiveShadowTransmittance(ss, r);
+    if (!probeParams.quality) {
+      for (unsigned j = 0; j < probeParams.draws; ++j)
+        pcg_uniform(&expected);
+      out.expectedDraws = ss.rs.state == expected.state;
+    }
+  }
 }
 
 VISRTX_GLOBAL void __raygen__appearanceProbe()

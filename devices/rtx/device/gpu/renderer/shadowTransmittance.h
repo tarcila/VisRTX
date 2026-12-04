@@ -33,13 +33,12 @@
 
 #include "gpu/intersectRay.h"
 #include "gpu/renderer/common.h" // RayType
+#include "gpu/volumeIntegration.h"
+#include "gpu/volumeIntervals.h"
 
-// Shadow-ray transmittance for path tracers. Returns vec3 transmittance
-// (1 = unblocked, 0 = blocked); composes multiplicatively. Pair with
-// SurfaceShadow (surface) and vec3 (volume) any-hit programs.
-//
-// Opacity-over renderers use raygen_helpers.h's float variants instead — the
-// conventions are not interchangeable without swapping anyhit programs.
+// Interactive and Quality use RGB surface transmission. The separate V-only
+// interval trace carries a query, never a surface attenuation payload.
+// Fast and Debug keep their legacy opacity-over shadow programs.
 
 namespace visrtx {
 
@@ -61,25 +60,63 @@ VISRTX_DEVICE vec3 surfaceShadowTransmittance(ScreenSample &ss,
   return shadow.transmittance;
 }
 
-template <typename Payload>
-VISRTX_DEVICE void traceVolumeShadow(ScreenSample &ss,
-    const Ray &r,
-    Payload &payload,
-    bool preserveTransmittance)
+// Interactive AO is explicitly surface-only, even inside an opaque volume.
+VISRTX_DEVICE float surfaceShadowOcclusion(ScreenSample &ss, const Ray &r)
 {
-  const bool previous = ss.preserveVolumeTransmittance;
-  ss.preserveVolumeTransmittance = preserveTransmittance;
-  intersectVolume(
-      ss, r, RayType::SHADOW, &payload, OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT);
-  ss.preserveVolumeTransmittance = previous;
+  return 1.f - luminance(surfaceShadowTransmittance(ss, r));
 }
 
-VISRTX_DEVICE vec3 volumeShadowTransmittance(
+VISRTX_DEVICE float interactiveVolumeShadowT(
     ScreenSample &ss, const Ray &r, bool preserveTransmittance = false)
 {
-  vec3 transmittance = vec3(1.0f);
-  traceVolumeShadow(ss, r, transmittance, preserveTransmittance);
-  return transmittance;
+  const float inverseRate = ss.frameData->renderer.params.interactive
+                                .inverseVolumeSamplingRateShadows;
+  float volume = 1.f;
+  forEachOccurrenceInterval(ss, r, [&](const VolumeHit &hit) {
+    VolumeMarch march{0.f, inverseRate};
+    if (preserveTransmittance)
+      march.transmittance = &volume;
+    rayMarchVolume(ss, hit, march);
+    if (!march.transmittance)
+      volume *= 1.f - march.opacity;
+    return volume > 0.f;
+  });
+  return volume;
+}
+
+VISRTX_DEVICE vec3 interactiveShadowTransmittance(
+    ScreenSample &ss, const Ray &r)
+{
+  const vec3 surface = surfaceShadowTransmittance(ss, r);
+  return surface == vec3(0.f) ? surface : surface * interactiveVolumeShadowT(ss, r);
+}
+
+VISRTX_DEVICE vec3 qualityVolumeShadowT(
+    ScreenSample &ss, const Ray &r, bool preserveTransmittance = false)
+{
+  // The ratio tracker broadcasts scalar extinction to its vec3 accumulator.
+  // Keep it separate from surface tint for contribution-weighted roulette.
+  const bool previous = ss.preserveVolumeTransmittance;
+  ss.preserveVolumeTransmittance = preserveTransmittance;
+  vec3 volume(1.f);
+  forEachOccurrenceInterval(ss, r, [&](const VolumeHit &hit) {
+    ratioTrackTransmittanceVolume(ss, hit, volume);
+    return volume.x > 0.f;
+  });
+  ss.preserveVolumeTransmittance = previous;
+  return volume;
+}
+
+VISRTX_DEVICE vec3 qualityShadowTransmittance(ScreenSample &ss,
+    const Ray &r,
+    const InstanceLightGPUData *target = nullptr,
+    uint32_t targetPrim = ~0u,
+    bool preserveTransmittance = false)
+{
+  const vec3 surface = surfaceShadowTransmittance(ss, r, target, targetPrim);
+  return surface == vec3(0.f)
+      ? surface
+      : surface * qualityVolumeShadowT(ss, r, preserveTransmittance);
 }
 
 } // namespace visrtx

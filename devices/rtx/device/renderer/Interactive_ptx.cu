@@ -59,30 +59,6 @@ namespace visrtx {
 
 DECLARE_FRAME_DATA(frameData)
 
-// AO occlusion from surface shadow transmittance (1 = fully blocked).
-static VISRTX_DEVICE float surfaceShadowOcclusion(
-    ScreenSample &ss, const Ray &r)
-{
-  return 1.0f - luminance(surfaceShadowTransmittance(ss, r));
-}
-
-// Ordinary light shadows retain the preview's opacity/early-out policy.
-// Bounded volume-light connections instead multiply transmission along the
-// same trace, without ever reconstructing it from coverage.
-struct VolumeShadow
-{
-  float opacity{0.f};
-  float T{1.f};
-};
-
-static VISRTX_DEVICE float interactiveVolumeShadowT(
-    ScreenSample &ss, const Ray &r, bool preserveTransmittance = false)
-{
-  VolumeShadow shadow;
-  traceVolumeShadow(ss, r, shadow, preserveTransmittance);
-  return preserveTransmittance ? shadow.T : 1.f - shadow.opacity;
-}
-
 struct SingleScatterLighting
 {
   static VISRTX_DEVICE bool enabled()
@@ -128,7 +104,7 @@ struct SingleScatterLighting
       return vec3(0.f);
     const vec3 dir = normalize(ls.dir);
     const float phase = evaluatePhase(point.anisotropy, dot(ray.dir, dir));
-    // Both traversables see the full connection. Exclude the sampled mesh
+    // Both shadow queries see the full connection. Exclude the sampled mesh
     // endpoint by identity, so nearby blockers still cast a shadow.
     const Ray shadow = {origin, dir, {0.f, ls.dist}};
 #ifdef VISRTX_TRACE_VOLUME_CONNECTIONS
@@ -152,47 +128,22 @@ struct SingleScatterLighting
 // The preview samples only one reflection direction. Integrate its owned
 // sources up to an opaque boundary or escape. A cutout changes coverage,
 // not direction or source ownership. Retain T across domains AND surfaces.
-static VISRTX_DEVICE vec3 reflectedVolumeEmission(ScreenSample &ss,
-    Ray ray,
-    SurfaceHit boundary,
-    bool skipRegistered,
-    float &endpointT)
+static VISRTX_DEVICE vec3 reflectedVolumeEmission(
+    ScreenSample &ss, Ray ray, SurfaceHit boundary, bool skipRegistered)
 {
   const auto &fd = *ss.frameData;
   double T = 1.;
   glm::dvec3 radiance(0.);
-  bool firstInterval = true;
   while (T > 0. && ray.t.lower < ray.t.upper) {
     Ray interval = ray;
     if (boundary.foundHit)
       interval.t.upper = boundary.t;
-    while (T > 0. && interval.t.lower < interval.t.upper) {
-      VolumeHit hit{};
-      intersectVolume(ss, interval, RayType::PRIMARY, &hit);
-      if (!hit.foundHit)
-        break;
-      hit.localRay.t.upper = fminf(hit.localRay.t.upper, interval.t.upper);
-      if (!(hit.localRay.t.upper > interval.t.lower))
-        break;
-      vec3 emission(0.f);
-      const bool deposit = hit.volume->type == VolumeType::MDL
-          && !(skipRegistered && registeredVolumeEmitter(fd.world, hit));
-      VolumeMarch march{0.f, fd.renderer.inverseVolumeSamplingRate};
-      float segmentT = 1.f;
-      march.transmittance = &segmentT;
-      march.emission = deposit ? &emission : nullptr;
-      rayMarchVolume(ss, hit, march);
-      radiance += T * glm::dvec3(emission);
-      T *= segmentT;
-      interval.t.lower = hit.localRay.t.upper;
-    }
-    if (firstInterval) {
-      endpointT = float(T);
-      firstInterval = false;
-    }
-    if (!boundary.foundHit || !(T > 0.)
-        || (!fd.world.hasUnregisteredVolumeEmitter
-            && (skipRegistered || !fd.world.numVolumeEmitters)))
+    const auto volume = marchAppearance(ss, interval,
+        fd.renderer.inverseVolumeSamplingRate, false, nullptr, true,
+        skipRegistered, true);
+    radiance += T * glm::dvec3(volume.radiance);
+    T *= volume.transmission;
+    if (!boundary.foundHit || !(T > 0.))
       break;
     T *= uncoveredVolumeRayFraction(ss, boundary);
     ray.t.lower = nextafterf(boundary.t, INFINITY);
@@ -330,12 +281,7 @@ struct InteractiveShadingPolicy
           {hit.epsilon, shadowDist},
       };
 
-      // Surface shadows are tinted (vec3); volume shadows stay scalar.
-      const vec3 surfaceTransmittance =
-          surfaceShadowTransmittance(ss, shadowRay);
-      const float volumeTransmittance =
-          interactiveVolumeShadowT(ss, shadowRay);
-      const vec3 attenuation = surfaceTransmittance * volumeTransmittance;
+      const vec3 attenuation = interactiveShadowTransmittance(ss, shadowRay);
 
       if (glm::all(
               glm::lessThanEqual(attenuation, vec3(MIN_CONTRIBUTION_EPSILON))))
@@ -428,8 +374,8 @@ struct InteractiveShadingPolicy
                 dirC,
                 {hit.epsilon, std::numeric_limits<float>::max()},
             };
-            const vec3 attenuation = surfaceShadowTransmittance(ss, shadowRay)
-                * interactiveVolumeShadowT(ss, shadowRay);
+            const vec3 attenuation =
+                interactiveShadowTransmittance(ss, shadowRay);
             contrib += contribC * attenuation;
           }
         }
@@ -458,24 +404,10 @@ struct InteractiveShadingPolicy
           OPTIX_RAY_FLAG_DISABLE_ANYHIT,
           secondaryWithAllLightsMask());
 
-      // A matched continuation can collect only sources omitted from the
-      // snapshot. An unmatched reflection (including a mirror) owns all.
-      const bool volumeMatched =
-          receiver == VolumeLightReceiver::MatchedContinuation;
-      float endpointT = 1.f;
-      if (world.numVolumeInstances)
-        contrib += nextRay.contributionWeight
-            * reflectedVolumeEmission(
-                ss, bounceRay, bounceHit, volumeMatched, endpointT);
-      if (bounceHit.foundHit && bounceHit.isLightProxy()) {
-        // Deposit nothing. An area light is a registered, NEE-sampled emitter
-        // and the loop above already counted its full contribution -- the same
-        // rule that keeps a sampleable emissive surface out of the deposit
-        // below. Weighting the two against each other would need Interactive's
-        // NEE density here; until then the reflection of the light itself is
-        // owed to NEE, and stays absent off a mirror exactly as an emissive
-        // surface's does.
-      } else if (bounceHit.foundHit) {
+      // A proxy stops the bounce but deposits no endpoint radiance: NEE
+      // owns that emitter. The foreground medium still contributes.
+      vec3 endpoint(0.f);
+      if (bounceHit.foundHit && !bounceHit.isLightProxy()) {
         MaterialShadingState bounceShadingState;
         materialInitShading(
             &bounceShadingState, frameData, *bounceHit.material, bounceHit);
@@ -493,8 +425,8 @@ struct InteractiveShadingPolicy
         // for Interactive.
         if (!bounceHit.material->emissionIsSampleable)
           color += materialEvaluateEmission(bounceShadingState, -bounceRay.dir);
-        contrib += endpointT * color * nextRay.contributionWeight;
-      } else {
+        endpoint = color;
+      } else if (!bounceHit.foundHit) {
         vec3 hdri;
         // Illumination, not the camera backdrop: an indirect bounce must see
         // hidden HDRIs, exactly as both NEE strata above do. Using the
@@ -518,9 +450,34 @@ struct InteractiveShadingPolicy
           const float wBsdf = isinf(nextRay.pdf)
               ? 1.0f
               : nextRay.pdf / (nextRay.pdf + pLight + pCosine);
-          contrib += endpointT * wBsdf * hdri * nextRay.contributionWeight;
+          endpoint = wBsdf * hdri;
         }
       }
+
+      Ray clipped = bounceRay;
+      if (bounceHit.foundHit)
+        clipped.t.upper = bounceHit.t;
+      const bool volumeMatched =
+          receiver == VolumeLightReceiver::MatchedContinuation;
+      const bool hdrVolume = world.numVolumeEmitters
+          || world.hasUnregisteredVolumeEmitter;
+      const auto volume = marchAppearance(ss, clipped,
+          rendererParams.inverseVolumeSamplingRate, false, nullptr, hdrVolume,
+          volumeMatched);
+      vec3 foreground = volume.color + volume.radiance;
+      if (hdrVolume && bounceHit.foundHit) {
+        const float uncovered = uncoveredVolumeRayFraction(ss, bounceHit);
+        bounceRay.t.lower = nextafterf(bounceHit.t, INFINITY);
+        if (uncovered > 0.f && bounceRay.t.lower < bounceRay.t.upper) {
+          SurfaceHit nextBoundary{};
+          intersectSurface(ss, bounceRay, RayType::PRIMARY, &nextBoundary,
+              OPTIX_RAY_FLAG_DISABLE_ANYHIT, secondaryWithAllLightsMask());
+          foreground += volume.transmission * uncovered
+              * reflectedVolumeEmission(ss, bounceRay, nextBoundary, volumeMatched);
+        }
+      }
+      contrib += (foreground + volume.transmission * endpoint)
+          * nextRay.contributionWeight;
     }
 
     return contrib;
@@ -541,58 +498,39 @@ VISRTX_GLOBAL void __miss__shadow()
 
 VISRTX_GLOBAL void __anyhit__shadow()
 {
-  auto &rendererParams = frameData.renderer.params;
-
-  if (ray::isIntersectingSurfaces()) {
-    ray::cullCutPlane();
-    auto &shadow = ray::rayData<SurfaceShadow>();
-    if (shadow.target && shadow.targetPrim == ray::primID()
-        && shadow.target->surfaceInstanceIndex
-            == DeviceObjectIndex(ray::instID())
-        && frameData.world.surfaceInstances[ray::instID()]
-                .surfaces[ray::objID()]
-            == shadow.target->emitterSurface) {
-      optixIgnoreIntersection();
-      return;
-    }
-    SurfaceHit hit;
-    ray::populateSurfaceHit(hit);
-    auto &transmittance = shadow.transmittance;
-
-    // Fully opaque material: skip the init/opacity callable chain.
-    if (hit.material->isFullyOpaque) {
-      transmittance = vec3(0.0f);
-      optixTerminateRay();
-      return;
-    }
-
-    MaterialShadingState shadingState;
-    materialInitShading(&shadingState, frameData, *hit.material, hit);
-    const float alpha = materialEvaluateOpacity(shadingState);
-    const vec3 T = materialEvaluateTransmission(shadingState);
-
-    transmittance *= (1.0f - alpha * (1.0f - T));
-
-    if (glm::all(
-            glm::lessThanEqual(transmittance, vec3(1.f - OPACITY_THRESHOLD))))
-      optixTerminateRay();
-    else
-      optixIgnoreIntersection();
-  } else {
-    auto &shadow = ray::rayData<VolumeShadow>();
-    auto &ss = ray::screenSample();
-    VolumeHit hit;
-    ray::populateVolumeHit(hit);
-    VolumeMarch march{shadow.opacity,
-        rendererParams.interactive.inverseVolumeSamplingRateShadows};
-    if (ss.preserveVolumeTransmittance)
-      march.transmittance = &shadow.T;
-    rayMarchVolume(ss, hit, march);
-    shadow.opacity = march.opacity;
-    if (march.transmittance ? shadow.T > 0.f
-                            : shadow.opacity < OPACITY_THRESHOLD)
-      optixIgnoreIntersection();
+  ray::cullCutPlane();
+  auto &shadow = ray::rayData<SurfaceShadow>();
+  if (shadow.target && shadow.targetPrim == ray::primID()
+      && shadow.target->surfaceInstanceIndex == DeviceObjectIndex(ray::instID())
+      && frameData.world.surfaceInstances[ray::instID()].surfaces[ray::objID()]
+          == shadow.target->emitterSurface) {
+    optixIgnoreIntersection();
+    return;
   }
+
+  SurfaceHit hit;
+  ray::populateSurfaceHit(hit);
+  auto &transmittance = shadow.transmittance;
+
+  // Fully opaque material: skip the init/opacity callable chain.
+  if (hit.material->isFullyOpaque) {
+    transmittance = vec3(0.0f);
+    optixTerminateRay();
+    return;
+  }
+
+  MaterialShadingState shadingState;
+  materialInitShading(&shadingState, frameData, *hit.material, hit);
+  const float alpha = materialEvaluateOpacity(shadingState);
+  const vec3 T = materialEvaluateTransmission(shadingState);
+
+  transmittance *= (1.0f - alpha * (1.0f - T));
+
+  if (glm::all(
+          glm::lessThanEqual(transmittance, vec3(1.f - OPACITY_THRESHOLD))))
+    optixTerminateRay();
+  else
+    optixIgnoreIntersection();
 }
 
 VISRTX_GLOBAL void __anyhit__shading()

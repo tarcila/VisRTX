@@ -108,7 +108,8 @@ make_test(TestMultiThreadedObjectCreation)
 make_test(TestSpheres)
 make_test(TestQualityVolumeOverlap)
 make_test(TestAppearanceVolumeOverlap)
-set_tests_properties(TestQualityVolumeOverlap TestAppearanceVolumeOverlap PROPERTIES ENVIRONMENT
+make_test(TestInteractiveVolumeSecondary)
+set_tests_properties(TestQualityVolumeOverlap TestAppearanceVolumeOverlap TestInteractiveVolumeSecondary PROPERTIES ENVIRONMENT
   "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:anari_library_visrtx>:$ENV{LD_LIBRARY_PATH}")
 make_test(TestWorldTraceMasks)
 # Inspect the private records published with a frame, using the build's layout.

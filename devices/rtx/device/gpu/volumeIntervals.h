@@ -20,8 +20,17 @@ enum class IntervalOp
 {
   Collect,
   NextBoundary,
-  NextMember
+  NextMember,
+  NextPiece
 };
+
+// Order pieces of each occurrence by entry, independent of other media's
+// boundaries. Equal entries collapse to the greatest exit on replay.
+VISRTX_DEVICE bool precedesPiece(
+    VolumeOccurrenceKey a, float lo, VolumeOccurrenceKey b, float otherLo)
+{
+  return a < b || (!(b < a) && lo < otherLo);
+}
 
 // Each operation is an order-independent reduction over the original clipped
 // ray. Nothing here consumes random numbers or commits a traversal hit.
@@ -50,6 +59,16 @@ VISRTX_DEVICE void reduceInterval(IntervalQuery &q, const VolumeInterval &v)
       q.boundary = fminf(q.boundary, v.lo);
     if (v.hi > q.cursor)
       q.boundary = fminf(q.boundary, v.hi);
+    break;
+  case IntervalOp::NextPiece:
+    if (q.hasAfter && !precedesPiece(q.after, q.cursor, v.key, v.lo))
+      break;
+    if (!q.found || precedesPiece(v.key, v.lo, q.member.key, q.member.lo)
+        || (!precedesPiece(q.member.key, q.member.lo, v.key, v.lo)
+            && v.hi > q.member.hi)) {
+      q.member = v;
+      q.found = true;
+    }
     break;
   case IntervalOp::NextMember:
     if (v.lo <= q.cursor && q.cursor < v.hi && (!q.hasAfter || q.after < v.key)
@@ -172,7 +191,80 @@ VISRTX_DEVICE Membership compareMembership(
   return common ? Membership::Connected : Membership::Disjoint;
 }
 
+// On overflow keep the source in trace mode. No consumer ever sees the
+// partial list, and no integration or RNG work has happened yet.
+template <int Capacity>
+VISRTX_DEVICE bool collectIntervals(
+    IntervalSource &src, VolumeInterval (&list)[Capacity])
+{
+  static_assert(Capacity > 0, "positive interval capacity required");
+  const auto &world = src.ss.frameData->world;
+  if (!(src.ray.t.lower < src.ray.t.upper) || !world.worldTraversable
+      || !world.numVolumeInstances)
+    return false;
+  IntervalQuery collect{IntervalOp::Collect};
+  collect.list = list;
+  collect.capacity = Capacity;
+  src.query(collect);
+  if (!collect.overflow) {
+    for (int i = 1; i < collect.count; ++i) {
+      auto v = list[i];
+      int j = i;
+      while (j && precedesPiece(v.key, v.lo, list[j - 1].key, list[j - 1].lo)) {
+        list[j] = list[j - 1];
+        --j;
+      }
+      list[j] = v;
+    }
+    src.list = list;
+    src.count = collect.count;
+  }
+  return collect.count != 0;
+}
+
 } // namespace detail
+
+// Visit the clipped union of each occurrence's support. Unlike an active-set
+// sweep, a nested volume cannot split another occurrence's tracking stream.
+template <int Capacity = 8, typename Visitor>
+VISRTX_DEVICE void forEachOccurrenceInterval(
+    ScreenSample &ss, const Ray &clipped, Visitor &&visit)
+{
+  using namespace detail;
+  VolumeInterval list[Capacity];
+  IntervalSource src{ss, clipped, nullptr, 0};
+  if (!collectIntervals(src, list))
+    return;
+  IntervalQuery next{IntervalOp::NextPiece};
+  VolumeHit run{};
+  VolumeOccurrenceKey key{};
+  for (int i = 0;;) {
+    VolumeInterval piece;
+    if (src.list) {
+      if (i == src.count)
+        break;
+      piece = list[i++];
+    } else {
+      src.query(next);
+      if (!next.found)
+        break;
+      piece = next.member;
+      next.after = piece.key;
+      next.cursor = piece.lo;
+      next.hasAfter = true;
+      next.found = false;
+    }
+    if (!run.foundHit || key < piece.key || run.localRay.t.upper < piece.lo) {
+      if (run.foundHit && !visit(run))
+        return;
+      key = piece.key;
+      run = piece.hit;
+    } else
+      run.localRay.t.upper = fmaxf(run.localRay.t.upper, piece.hi);
+  }
+  if (run.foundHit)
+    visit(run);
+}
 
 // Valid for the duration of the segment visitor. Each call starts at the
 // smallest active occurrence again, without retaining a variable-sized set.
@@ -206,32 +298,10 @@ VISRTX_DEVICE void forEachActiveSegment(
     ScreenSample &ss, Ray clipped, Visitor &visit)
 {
   using namespace detail;
-  static_assert(Capacity > 0, "positive interval capacity required");
-  const auto &world = ss.frameData->world;
-  if (!(clipped.t.lower < clipped.t.upper) || !world.worldTraversable
-      || !world.numVolumeInstances)
-    return;
   VolumeInterval list[Capacity];
   IntervalSource src{ss, clipped, nullptr, 0};
-  IntervalQuery collect{IntervalOp::Collect};
-  collect.list = list;
-  collect.capacity = Capacity;
-  src.query(collect);
-  if (!collect.count)
+  if (!collectIntervals(src, list))
     return;
-  if (!collect.overflow) {
-    for (int i = 1; i < collect.count; ++i) {
-      auto v = list[i];
-      int j = i;
-      while (j && v.key < list[j - 1].key) {
-        list[j] = list[j - 1];
-        --j;
-      }
-      list[j] = v;
-    }
-    src.list = list;
-    src.count = collect.count;
-  }
 
   bool connectedBefore = false;
   for (float lo = clipped.t.lower; lo < clipped.t.upper;) {

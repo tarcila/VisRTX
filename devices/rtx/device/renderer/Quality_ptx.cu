@@ -553,59 +553,37 @@ VISRTX_GLOBAL void __closesthit__shadow() {}
 
 VISRTX_GLOBAL void __anyhit__shadow()
 {
-  if (ray::isIntersectingSurfaces()) {
-    ray::cullCutPlane();
-    auto &shadow = ray::rayData<SurfaceShadow>();
-    auto &attenuation = shadow.transmittance;
-    // Only the picked primitive at this placement is not a blocker. A
-    // triangle has one intersection; sphere/frustum samplers reject their
-    // back side. Other primitives, even on the emitter, still occlude.
-    if (shadow.target && shadow.targetPrim == ray::primID()
-        && shadow.target->surfaceInstanceIndex
-            == DeviceObjectIndex(ray::instID())
-        && frameData.world.surfaceInstances[ray::instID()]
-                .surfaces[ray::objID()]
-            == shadow.target->emitterSurface) {
-      optixIgnoreIntersection();
-      return;
-    }
-    SurfaceHit hit;
-    ray::populateSurfaceHit(hit);
-
-    // Fully opaque material: skip the init / opacity / transmission callable
-    // dispatch chain and just block the ray.
-    if (hit.material->isFullyOpaque) {
-      attenuation = vec3(0.0f);
-      optixTerminateRay();
-      return;
-    }
-
-    MaterialShadingState shadingState;
-    materialInitShading(&shadingState, frameData, *hit.material, hit);
-    auto blocking = shadowBlocking(shadingState);
-
-    attenuation *= (1.0f - blocking);
-
-    if (glm::all(glm::lessThanEqual(attenuation, vec3(ATTENUATION_EPSILON))))
-      optixTerminateRay();
-    else
-      optixIgnoreIntersection();
-  } else {
-    VolumeHit hit;
-    ray::populateVolumeHit(hit);
-
-    auto &attenuation = ray::rayData<vec3>();
-    // Unbiased ratio-tracking transmittance over this volume segment.
-    // Scalar σ_t (TF is monochrome) broadcast to vec3 in the callee.
-    auto &ss = ray::screenSample();
-    ratioTrackTransmittanceVolume(ss, hit, attenuation);
-
-    if (glm::all(glm::lessThanEqual(attenuation,
-            vec3(ss.preserveVolumeTransmittance ? 0.f : ATTENUATION_EPSILON))))
-      optixTerminateRay();
-    else
-      optixIgnoreIntersection();
+  ray::cullCutPlane();
+  auto &shadow = ray::rayData<SurfaceShadow>();
+  auto &attenuation = shadow.transmittance;
+  if (shadow.target && shadow.targetPrim == ray::primID()
+      && shadow.target->surfaceInstanceIndex == DeviceObjectIndex(ray::instID())
+      && frameData.world.surfaceInstances[ray::instID()].surfaces[ray::objID()]
+          == shadow.target->emitterSurface) {
+    optixIgnoreIntersection();
+    return;
   }
+  SurfaceHit hit;
+  ray::populateSurfaceHit(hit);
+
+  // Fully opaque material: skip the init / opacity / transmission callable
+  // dispatch chain and just block the ray.
+  if (hit.material->isFullyOpaque) {
+    attenuation = vec3(0.0f);
+    optixTerminateRay();
+    return;
+  }
+
+  MaterialShadingState shadingState;
+  materialInitShading(&shadingState, frameData, *hit.material, hit);
+  auto blocking = shadowBlocking(shadingState);
+
+  attenuation *= (1.0f - blocking);
+
+  if (glm::all(glm::lessThanEqual(attenuation, vec3(ATTENUATION_EPSILON))))
+    optixTerminateRay();
+  else
+    optixIgnoreIntersection();
 }
 
 VISRTX_GLOBAL void __miss__shadow() {}
@@ -697,7 +675,7 @@ VISRTX_GLOBAL void __raygen__()
           && bounceDepth + 1 < qualityParams.maxRayDepth;
       const int layers = qualityParams.maxTransparencyDepth - transparencyDepth;
       auto mediumT = [&](const Ray &r) {
-        return volumeShadowTransmittance(ss, r, /*preserveTransmittance=*/true).x;
+        return qualityVolumeShadowT(ss, r, /*preserveTransmittance=*/true).x;
       };
 
       sample.color += applyFogVisibility(
@@ -758,10 +736,11 @@ VISRTX_GLOBAL void __raygen__()
               // physical segment; only the sampled geometry endpoint is
               // excluded, by identity in the surface any-hit program.
               const Ray shadowRay{scatterPos, toLight, {0.f, lightSample.dist}};
-              const auto attenuation = surfaceShadowTransmittance(
-                  ss, shadowRay, source, lightSample.emitterPrim)
-                  * volumeShadowTransmittance(
-                      ss, shadowRay, /*preserveTransmittance=*/true);
+              const auto attenuation = qualityShadowTransmittance(ss,
+                  shadowRay,
+                  source,
+                  lightSample.emitterPrim,
+                  /*preserveTransmittance=*/true);
               sample.color += applyFogVisibility(
                   contribUpper * attenuation, appearanceWeight);
             }
@@ -1023,8 +1002,7 @@ VISRTX_GLOBAL void __raygen__()
                 };
                 ss.shadowContribWeight = glm::min(1.0f, maxContrib * 2.0f);
                 const auto attenuation =
-                    surfaceShadowTransmittance(ss, shadowRay)
-                    * volumeShadowTransmittance(ss, shadowRay);
+                    qualityShadowTransmittance(ss, shadowRay);
                 ss.shadowContribWeight = 1.0f;
                 sample.color += applyFogVisibility(
                     contribUpper * attenuation, surfaceAppearanceWeight);
@@ -1067,8 +1045,7 @@ VISRTX_GLOBAL void __raygen__()
                 };
                 ss.shadowContribWeight = glm::min(1.0f, maxContrib * 2.0f);
                 const auto attenuation =
-                    surfaceShadowTransmittance(ss, shadowRay)
-                    * volumeShadowTransmittance(ss, shadowRay);
+                    qualityShadowTransmittance(ss, shadowRay);
                 ss.shadowContribWeight = 1.0f;
                 sample.color += applyFogVisibility(
                     contribUpper * attenuation, surfaceAppearanceWeight);

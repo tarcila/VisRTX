@@ -60,7 +60,7 @@ struct MixedScatterGuide
       return;
     mass += w;
     if (pcg_uniform(&rng) * mass < w)
-      sample = {t, weight / float(w), g};
+      sample = {t, g, weight / float(w)};
   }
 };
 

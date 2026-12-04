@@ -246,11 +246,18 @@ constexpr Family families[] = {{Slot::SpatialFieldSamplerRegular,
         NvdbRectilinearSampler_PATH},
     {Slot::SpatialFieldSamplerCustom, "Custom", CustomFieldSampler_PATH}};
 
+enum class ProbeMode
+{
+  Mixed,
+  Intervals,
+  Appearance,
+  Secondary
+};
+
 OptixPipeline makePipeline(OptixDeviceContext ctx,
     Storage &store,
     OptixShaderBindingTable &sbt,
-    bool intervals,
-    bool appearance)
+    ProbeMode mode)
 {
   Programs p{ctx};
   p.options.traversableGraphFlags =
@@ -264,9 +271,10 @@ OptixPipeline makePipeline(OptixDeviceContext ctx,
   OptixProgramGroupDesc pg{};
   pg.kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
   pg.raygen = {mod,
-      appearance      ? "__raygen__appearanceProbe"
-          : intervals ? "__raygen__intervalProbe"
-                      : "__raygen__probe"};
+      mode == ProbeMode::Secondary        ? "__raygen__secondaryProbe"
+          : mode == ProbeMode::Appearance ? "__raygen__appearanceProbe"
+          : mode == ProbeMode::Intervals  ? "__raygen__intervalProbe"
+                                          : "__raygen__probe"};
   auto rg = record(p.group(pg));
   sbt.raygenRecord = store.upload(&rg);
   pg = {};
@@ -297,13 +305,24 @@ OptixPipeline makePipeline(OptixDeviceContext ctx,
   pg.hitgroup.moduleIS = p.load(Intersectors_PATH);
   pg.hitgroup.entryFunctionNameIS = "__intersection__qualityVolume";
   hits[SBT_VOLUME_OFFSET] = record(p.group(pg));
-  if (appearance) {
+  if (mode == ProbeMode::Appearance) {
     pg.hitgroup.moduleCH = mod;
     pg.hitgroup.entryFunctionNameCH = "__closesthit__legacyVolume";
     pg.hitgroup.entryFunctionNameIS = "__intersection__volume";
     hits[SBT_VOLUME_OFFSET] = record(p.group(pg));
   }
-  if (intervals || appearance) {
+  if (mode == ProbeMode::Secondary) {
+    auto blocker = pg;
+    blocker.hitgroup.moduleCH = nullptr;
+    blocker.hitgroup.entryFunctionNameCH = nullptr;
+    blocker.hitgroup.moduleAH = mod;
+    blocker.hitgroup.moduleIS = nullptr;
+    blocker.hitgroup.entryFunctionNameIS = nullptr;
+    blocker.hitgroup.entryFunctionNameAH = "__anyhit__probeBlocker";
+    hits[NUM_SBT_PRIMITIVE_INTERSECTOR_ENTRIES + SBT_TRIANGLE_OFFSET] =
+        record(p.group(blocker));
+  }
+  if (mode != ProbeMode::Mixed) {
     pg.hitgroup.moduleCH = nullptr;
     pg.hitgroup.entryFunctionNameCH = nullptr;
     pg.hitgroup.entryFunctionNameIS = "__intersection__volume";
@@ -332,12 +351,16 @@ OptixPipeline makePipeline(OptixDeviceContext ctx,
     };
     callable(Entry::SampleDistance,
         std::string("__direct_callable__sampleDistance") + family.name);
-    if (appearance) {
+    if (mode == ProbeMode::Secondary)
+      callable(Entry::RatioTrackTransmittance,
+          std::string("__direct_callable__ratioTrackTransmittance")
+              + family.name);
+    if (mode == ProbeMode::Appearance)
       callable(Entry::AppearanceSample,
           std::string("__direct_callable__appearanceSample") + family.name);
+    if (mode == ProbeMode::Appearance || mode == ProbeMode::Secondary)
       callable(Entry::RayMarchVolume,
           std::string("__direct_callable__rayMarchVolume") + family.name);
-    }
     if (family.slot == Slot::SpatialFieldSamplerCustom) {
       callable(Entry::Init, "__direct_callable__initCustomSampler");
       callable(Entry::SampleValue, "__direct_callable__sampleValueCustom");
@@ -562,11 +585,118 @@ struct Medium
   bool blue{};
   int field{}; // x gradient, NaN, edge of hole, y gradient or z step
   float unitDistance{1.f};
+  unsigned binding{};
+  float supportLo{}, supportHi{1.f};
 };
-void runAppearance(OptixDeviceContext ctx,
+
+template <typename Scene>
+void runSecondary(Storage &store,
+    OptixPipeline pipeline,
+    const OptixShaderBindingTable &sbt,
+    Params &p,
+    Scene scene)
+{
+  constexpr unsigned n = 100000;
+  std::vector<SecondaryOutput> readings(n);
+  p.secondary = reinterpret_cast<SecondaryOutput *>(
+      store.allocate(n * sizeof(SecondaryOutput)));
+  auto trace = [&](unsigned samples) {
+    check(optixLaunch(
+        pipeline, nullptr, store.upload(&p), sizeof(p), &sbt, samples, 1, 1));
+    check(cudaMemcpy(readings.data(),
+        p.secondary,
+        samples * sizeof(SecondaryOutput),
+        cudaMemcpyDeviceToHost));
+    glm::dvec3 sum(0);
+    for (unsigned i = 0; i < samples; ++i)
+      sum += glm::dvec3(readings[i].factor);
+    return vec3(sum / double(samples));
+  };
+  scene({});
+  p.ao = true;
+  const auto ao = trace(1);
+  require(ao.x > 0.f && ao.x < 1.f, "AO control must see a partial blocker");
+  // Same placement/binding: [1,1.5] U [1.375,1.625] U [1.75,2].
+  // The second binding and a transformed copy count independently.
+  Medium a{1, 2, .5f, 1.f / 512, 7};
+  auto b = a, c = a, slot = a, nested = a;
+  a.supportHi = .5f;
+  b.supportLo = .375f;
+  b.supportHi = .625f;
+  c.supportLo = .75f;
+  slot.binding = 1;
+  slot.supportLo = .25f;
+  slot.supportHi = .75f;
+  nested.key = 8;
+  nested.lo = 1.25f;
+  nested.hi = 1.75f;
+  auto shorter = a;
+  shorter.supportHi = .125f; // same start as a, different exit
+  bool ok = true;
+  for (bool overflow : {false, true}) {
+    std::vector<Medium> pieces{a, b, c, slot, nested, shorter};
+    if (overflow)
+      pieces.insert(pieces.end(), 8, a);
+    for (bool reverse : {false, true}) {
+      if (reverse)
+        std::reverse(pieces.begin(), pieces.end());
+      scene(pieces);
+      p.ao = true;
+      p.opaque = false;
+      require(trace(1) == ao, "volumes or proxy changed isolated AO factor");
+      p.ao = false;
+      for (bool opaque : {false, true}) {
+        p.opaque = opaque;
+        for (float end : {1.5f, 3.f}) {
+          const bool inside = end < 2.f;
+          p.limit = end;
+          const float volumeT = std::pow(.5f, inside ? 1.f : 1.875f);
+          const vec3 want = opaque ? vec3(0) : volumeT * vec3(.8f, .5f, .25f);
+          for (bool quality : {false, true}) {
+            p.quality = quality;
+            p.draws = inside ? 3 : 4;
+            const auto got = trace(quality && !opaque ? n : 1);
+            bool pass =
+                glm::all(glm::lessThanEqual(glm::abs(got - want), vec3(.01f)));
+            // No second jitter on other occurrences' boundaries or prefix
+            // replay.
+            if (!quality && !opaque)
+              pass &= readings[0].expectedDraws;
+            if (!pass)
+              std::cerr << "shadow quality=" << quality
+                        << " replay=" << overflow << " opaque=" << opaque
+                        << " end=" << end << ": got " << got.x << ',' << got.y
+                        << ',' << got.z << " expected " << want.x << ','
+                        << want.y << ',' << want.z << '\n';
+            ok &= pass;
+          }
+        }
+      }
+    }
+  }
+  require(ok, "shadow transmission or once-only RNG consumption");
+
+  // A step in the extinction at z=1.5 distinguishes the shadow sampling
+  // control from the camera's rate. At h=2 only one sample is taken: it
+  // sees either vacuum or opacity .75, weighted by the legacy full step.
+  p.ao = p.quality = p.opaque = false;
+  p.limit = 3.f;
+  const Medium step{1, 2, 0.f, 1.f / 512, 2, true, 4};
+  scene({step});
+  const float fine = trace(1).x / .8f;
+  scene({step}, 1024.f);
+  const float coarse = trace(1).x / .8f;
+  require(std::abs(fine - .5f) <= .01f
+          && (std::abs(coarse - 1.f) <= .01f
+              || std::abs(coarse - .0625f) <= .01f),
+      "shadow sampling rate ignored");
+}
+
+void runMarchFixture(OptixDeviceContext ctx,
     Storage &store,
     OptixPipeline pipeline,
-    const OptixShaderBindingTable &sbt)
+    const OptixShaderBindingTable &sbt,
+    bool secondary)
 {
   const float nan = std::numeric_limits<float>::quiet_NaN();
   const float values[] = {0, 1, 0, 1, 0, 1, 0, 1};
@@ -632,12 +762,29 @@ void runAppearance(OptixDeviceContext ctx,
   FrameGPUData frame{};
   frame.registry.fields =
       reinterpret_cast<SpatialFieldGPUData *>(store.upload(fields, 5));
-  const float2 bounds{0, 1};
+  const float2 bounds{0, secondary ? .75f : 1.f};
   auto boundsPtr = reinterpret_cast<float2 *>(store.upload(&bounds));
   Params p{};
-  p.appearance = reinterpret_cast<AppearanceOutput *>(
-      store.allocate(sizeof(AppearanceOutput)));
-  auto scene = [&](std::vector<Medium> media) {
+  if (!secondary)
+    p.appearance = reinterpret_cast<AppearanceOutput *>(
+        store.allocate(sizeof(AppearanceOutput)));
+  OptixTraversableHandle triangle{};
+  if (secondary) {
+    const float3 verts[] = {{-1, -1, 0}, {2, -1, 0}, {-1, 2, 0}};
+    auto vertices = store.upload(verts, 3);
+    OptixBuildInput tri{};
+    tri.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
+    tri.triangleArray.vertexBuffers = &vertices;
+    tri.triangleArray.numVertices = 3;
+    tri.triangleArray.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
+    tri.triangleArray.flags = &flags;
+    tri.triangleArray.numSbtRecords = 1;
+    triangle = build(ctx, store, tri);
+  }
+  auto scene = [&](std::vector<Medium> media, float inverseShadowRate = 1.f) {
+    if (secondary)
+      frame.renderer.params.interactive.inverseVolumeSamplingRateShadows =
+          inverseShadowRate;
     std::vector<OptixInstance> instances;
     std::vector<VolumeGPUData> volumes;
     std::vector<InstanceVolumeGPUData> placements;
@@ -645,7 +792,7 @@ void runAppearance(OptixDeviceContext ctx,
       const int index = volumes.size();
       auto &v = volumes.emplace_back();
       v.id = 100 - m.key;
-      v.bounds = {vec3(0), vec3(1)};
+      v.bounds = {{0, 0, m.supportLo}, {1, 1, m.supportHi}};
       v.stepSize = m.step;
       auto &tf = v.data.tf1d;
       tf.field = m.field;
@@ -660,7 +807,7 @@ void runAppearance(OptixDeviceContext ctx,
       auto &iv = placements.emplace_back();
       iv.id = 200 - m.key;
       iv.placement = m.key;
-      VolumeBindingGPUData binding{index, 0};
+      VolumeBindingGPUData binding{index, m.binding};
       iv.bindings =
           reinterpret_cast<VolumeBindingGPUData *>(store.upload(&binding));
       iv.worldToObject = mat3x4(1.f);
@@ -674,10 +821,29 @@ void runAppearance(OptixDeviceContext ctx,
       inst.transform[11] = m.lo;
       inst.traversableHandle = gas;
     }
-    frame.registry.volumes = reinterpret_cast<VolumeGPUData *>(
-        store.upload(volumes.data(), volumes.size()));
-    frame.world.volumeInstances = reinterpret_cast<InstanceVolumeGPUData *>(
-        store.upload(placements.data(), placements.size()));
+    if (secondary) {
+      OptixInstance blocker{};
+      blocker.transform[0] = blocker.transform[5] = blocker.transform[10] = 1;
+      blocker.transform[11] = .5f;
+      blocker.visibilityMask = VISRTX_MASK_GEOMETRY;
+      blocker.sbtOffset = SBT_TRIANGLE_OFFSET;
+      blocker.traversableHandle = triangle;
+      instances.push_back(blocker);
+      if (!media.empty()) {
+        // Mask, not hit program, must exclude this from shadows AND AO.
+        blocker.transform[11] = .1f;
+        blocker.visibilityMask = VISRTX_MASK_LIGHT_PROXY_HIDDEN;
+        instances.push_back(blocker);
+      }
+    }
+    frame.registry.volumes = volumes.empty()
+        ? nullptr
+        : reinterpret_cast<VolumeGPUData *>(
+              store.upload(volumes.data(), volumes.size()));
+    frame.world.volumeInstances = placements.empty()
+        ? nullptr
+        : reinterpret_cast<InstanceVolumeGPUData *>(
+              store.upload(placements.data(), placements.size()));
     frame.world.numVolumeInstances = placements.size();
     OptixBuildInput input{};
     input.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
@@ -687,6 +853,10 @@ void runAppearance(OptixDeviceContext ctx,
     frame.world.worldTraversable = build(ctx, store, input);
     p.frame = reinterpret_cast<FrameGPUData *>(store.upload(&frame));
   };
+  if (secondary) {
+    runSecondary(store, pipeline, sbt, p, scene);
+    return;
+  }
   auto trace = [&](float end, unsigned draws, bool legacy = false) {
     p.limit = end;
     p.legacy = legacy;
@@ -828,7 +998,7 @@ void runAppearance(OptixDeviceContext ctx,
       "lost or repeated medium on overflow");
 }
 
-void run(bool intervals, bool appearance)
+void run(ProbeMode mode)
 {
   check(cudaFree(nullptr));
   check(optixInit());
@@ -846,12 +1016,12 @@ void run(bool intervals, bool appearance)
       nonstd::make_scope_exit([&] { optixDeviceContextDestroy(ctx); });
   Storage storage;
   OptixShaderBindingTable sbt{};
-  auto pipeline = makePipeline(ctx, storage, sbt, intervals, appearance);
-  if (appearance) {
-    runAppearance(ctx, storage, pipeline, sbt);
+  auto pipeline = makePipeline(ctx, storage, sbt, mode);
+  if (mode == ProbeMode::Appearance || mode == ProbeMode::Secondary) {
+    runMarchFixture(ctx, storage, pipeline, sbt, mode == ProbeMode::Secondary);
     return;
   }
-  if (intervals) {
+  if (mode == ProbeMode::Intervals) {
     runIntervals(ctx, storage, pipeline, sbt);
     return;
   }
@@ -1104,8 +1274,11 @@ void run(bool intervals, bool appearance)
 int main(int argc, char **argv)
 {
   try {
-    run(argc == 2 && std::string(argv[1]) == "--intervals",
-        argc == 2 && std::string(argv[1]) == "--appearance");
+    const std::string arg = argc == 2 ? argv[1] : "";
+    run(arg == "--intervals"        ? ProbeMode::Intervals
+            : arg == "--appearance" ? ProbeMode::Appearance
+            : arg == "--secondary"  ? ProbeMode::Secondary
+                                    : ProbeMode::Mixed);
   } catch (const std::exception &e) {
     std::cerr << "MixedVolumeTrace: " << e.what() << '\n';
     return 1;

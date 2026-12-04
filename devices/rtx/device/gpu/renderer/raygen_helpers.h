@@ -46,8 +46,8 @@
 namespace visrtx {
 
 // Surface SHADOW ray → accumulated opacity (0 = unblocked, 1 = blocked).
-// Float payload init 0, accumulateValue(o, α, o) in __anyhit__shadow. The
-// path-tracing renderer uses vec3 transmittance instead — see
+// Float payload init 0, accumulateValue(o, α, o) in __anyhit__shadow.
+// Interactive and Quality use vec3 surface transmittance instead — see
 // shadowTransmittance.h.
 VISRTX_DEVICE float surfaceShadowOpacity(ScreenSample &ss, const Ray &r)
 {
