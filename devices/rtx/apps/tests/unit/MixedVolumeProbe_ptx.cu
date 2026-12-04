@@ -22,6 +22,19 @@ struct Result
   visrtx::vec3 normal{-1.f};
   unsigned binding{~0u};
 };
+struct SegmentMember
+{
+  visrtx::VolumeOccurrenceKey key;
+  float lo, hi;
+  bool mixed;
+  unsigned replay;
+};
+struct IntervalOutput
+{
+  SegmentMember members[128];
+  unsigned count;
+  bool invalidHit;
+};
 struct Params
 {
   OptixTraversableHandle world;
@@ -32,16 +45,61 @@ struct Params
   unsigned mask, rejectSurface, analytic, seed;
   bool quality;
   unsigned segment;
+  IntervalOutput *intervals;
+  float lower;
+  bool tiny;
 };
 } // namespace probe
 
 #ifdef __CUDACC__
 #include "gpu/qualityEvent.h"
 #include "gpu/volumeIntegration.h"
+#include "gpu/volumeIntervals.h"
 
 using namespace visrtx;
 using namespace probe;
 extern "C" __constant__ Params probeParams;
+
+VISRTX_GLOBAL void __raygen__intervalProbe()
+{
+  ScreenSample ss{};
+  ss.frameData = probeParams.frame;
+  Ray ray{{.25f, .25f, probeParams.originZ},
+      {0, 0, 1},
+      {probeParams.lower, probeParams.limit}};
+  auto &out = *probeParams.intervals;
+  out.count = 0;
+  out.invalidHit = false;
+  pcg_init(&ss.rs, 31, 29);
+  auto expectedStream = ss.rs;
+  auto visit =
+      [&](bool mixed, float lo, float hi, const ActiveVolumes &active) {
+        for (unsigned replay = 0; replay != 2; ++replay) {
+          active.forEach([&](const VolumeInterval &v) {
+            const auto &hit = v.hit;
+            out.invalidHit |= !hit.foundHit || !hit.volume || !hit.instance
+                || hit.localRay.org
+                    != vec3(.25f, .25f, (probeParams.originZ - 1) * .5f)
+                || hit.localRay.dir != vec3(0, 0, .5f)
+                || hit.localRay.t.lower != lo || hit.localRay.t.upper != hi
+                || v.key.placement != hit.instance->placement
+                || v.key.binding != hit.instance->bindings->binding;
+            if (out.count < 128)
+              out.members[out.count] = {v.key, lo, hi, mixed, replay};
+            ++out.count;
+            // Only the visitor may advance the shading stream, also on replay.
+            out.invalidHit |=
+                pcg_uniform(&ss.rs) != pcg_uniform(&expectedStream);
+          });
+        }
+        return true;
+      };
+  if (probeParams.tiny)
+    forEachActiveSegment<1>(ss, ray, visit);
+  else
+    forEachActiveSegment<16>(ss, ray, visit);
+  out.invalidHit |= expectedStream.state != ss.rs.state;
+}
 
 VISRTX_GLOBAL void __raygen__probe()
 {

@@ -37,6 +37,7 @@
 #include "gpu/nvdbTraversal.h"
 #include "gpu/qualityEvent.h"
 #include "gpu/shading_api.h"
+#include "gpu/volumeIntervals.h"
 #include "spatial_field/CustomFieldSamplerInline.h"
 
 // glm
@@ -1339,6 +1340,21 @@ VISRTX_GLOBAL void __intersection__volume()
           ray::localDirection(),
           t))
     reportIntersectionVolume(t);
+}
+
+VISRTX_GLOBAL void __anyhit__volumeInterval()
+{
+  auto &q = ray::rayData<detail::IntervalQuery>();
+  VolumeInterval interval;
+  ray::populateVolumeHit(interval.hit);
+  interval.key = ray::volumeOccurrenceKey(*ray::screenSample().frameData);
+  auto &t = interval.hit.localRay.t;
+  // In any-hit optixGetRayTmax() is the reported entry, not the endpoint.
+  interval.lo = t.lower;
+  interval.hi = t.upper = fminf(t.upper, q.endpoint);
+  if (interval.lo < interval.hi)
+    detail::reduceInterval(q, interval);
+  optixIgnoreIntersection();
 }
 
 VISRTX_GLOBAL void __intersection__qualityVolume()

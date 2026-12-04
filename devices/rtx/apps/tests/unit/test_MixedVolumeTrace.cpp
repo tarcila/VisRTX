@@ -245,8 +245,10 @@ constexpr Family families[] = {{Slot::SpatialFieldSamplerRegular,
         NvdbRectilinearSampler_PATH},
     {Slot::SpatialFieldSamplerCustom, "Custom", CustomFieldSampler_PATH}};
 
-OptixPipeline makePipeline(
-    OptixDeviceContext ctx, Storage &store, OptixShaderBindingTable &sbt)
+OptixPipeline makePipeline(OptixDeviceContext ctx,
+    Storage &store,
+    OptixShaderBindingTable &sbt,
+    bool intervals)
 {
   Programs p{ctx};
   p.options.traversableGraphFlags =
@@ -259,15 +261,16 @@ OptixPipeline makePipeline(
   auto mod = p.load(MixedVolumeProbe_PATH);
   OptixProgramGroupDesc pg{};
   pg.kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
-  pg.raygen = {mod, "__raygen__probe"};
+  pg.raygen = {mod, intervals ? "__raygen__intervalProbe" : "__raygen__probe"};
   auto rg = record(p.group(pg));
   sbt.raygenRecord = store.upload(&rg);
   pg = {};
   pg.kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
   pg.miss = {mod, "__miss__probe"};
   auto ms = record(p.group(pg));
-  sbt.missRecordBase = store.upload(&ms);
-  sbt.missRecordCount = 1;
+  std::vector<Record> misses(SBT_VOLUME_INTERVAL_RAY + 1, ms);
+  sbt.missRecordBase = store.upload(misses.data(), misses.size());
+  sbt.missRecordCount = misses.size();
   sbt.missRecordStrideInBytes = sizeof(Record);
   pg = {};
   pg.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
@@ -289,6 +292,16 @@ OptixPipeline makePipeline(
   pg.hitgroup.moduleIS = p.load(Intersectors_PATH);
   pg.hitgroup.entryFunctionNameIS = "__intersection__qualityVolume";
   hits[SBT_VOLUME_OFFSET] = record(p.group(pg));
+  if (intervals) {
+    pg.hitgroup.moduleCH = nullptr;
+    pg.hitgroup.entryFunctionNameCH = nullptr;
+    pg.hitgroup.entryFunctionNameIS = "__intersection__volume";
+    pg.hitgroup.moduleAH = pg.hitgroup.moduleIS;
+    pg.hitgroup.entryFunctionNameAH = "__anyhit__volumeInterval";
+    hits.resize(
+        hitgroupSbtRowOffset(SBT_VOLUME_INTERVAL_RAY) + SBT_VOLUME_OFFSET + 1,
+        record(p.group(pg)));
+  }
   sbt.hitgroupRecordBase = store.upload(hits.data(), hits.size());
   sbt.hitgroupRecordStrideInBytes = sizeof(Record);
   sbt.hitgroupRecordCount = hits.size();
@@ -367,7 +380,163 @@ void expect(const Result &r, const Result &want, const char *name)
   }
 }
 
-void run()
+struct Slab
+{
+  VolumeOccurrenceKey key;
+  float lo, hi;
+};
+
+// Independent oracle: union each key's supports, then sweep those unions.
+std::vector<SegmentMember> reference(
+    std::vector<Slab> reports, float origin, float lower, float upper)
+{
+  std::sort(reports.begin(), reports.end(), [](const Slab &a, const Slab &b) {
+    return a.key < b.key || (!(b.key < a.key) && a.lo < b.lo);
+  });
+  std::vector<Slab> unions;
+  std::vector<float> boundaries;
+  for (auto s : reports) {
+    s.lo = std::max(s.lo - origin, lower);
+    s.hi = std::min(s.hi - origin, upper);
+    if (!(s.lo < s.hi))
+      continue;
+    if (!unions.empty() && !(unions.back().key < s.key)
+        && s.lo <= unions.back().hi)
+      unions.back().hi = std::max(unions.back().hi, s.hi);
+    else
+      unions.push_back(s);
+  }
+  for (auto s : unions) {
+    boundaries.push_back(s.lo);
+    boundaries.push_back(s.hi);
+  }
+  std::sort(boundaries.begin(), boundaries.end());
+  std::vector<SegmentMember> expected;
+  for (size_t i = 1; i < boundaries.size(); ++i) {
+    float lo = boundaries[i - 1], hi = boundaries[i];
+    if (lo == hi)
+      continue;
+    for (unsigned replay : {0u, 1u}) {
+      for (auto s : unions) {
+        if (s.lo > lo || lo >= s.hi)
+          continue;
+        bool mixed = std::any_of(unions.begin(), unions.end(), [&](Slab other) {
+          return (s.key < other.key || other.key < s.key) && s.lo < other.hi
+              && other.lo < s.hi;
+        });
+        expected.push_back({s.key, lo, hi, mixed, replay});
+      }
+    }
+  }
+  return expected;
+}
+
+void runIntervals(OptixDeviceContext ctx,
+    Storage &store,
+    OptixPipeline pipeline,
+    const OptixShaderBindingTable &sbt)
+{
+  // Several constituent reports deliberately alias one logical occurrence.
+  // Same transform throughout: local z = (world z - 1)/2.
+  const std::vector<Slab> slabs = {{{3, 7}, 1, 4},
+      {{3, 7}, 2, 5},
+      {{3, 7}, 1, 4},
+      {{3, 9}, 2, 3},
+      {{1, 7}, 2, 3},
+      {{4, 0}, 4, 6},
+      {{3, 7}, 7, 8},
+      {{3, 7}, 7.5f, 8.5f},
+      {{5, 7}, 8.5f, 9},
+      {{5, 7}, std::nextafter(9.f, 10.f), 10}};
+  std::vector<InstanceVolumeGPUData> placements;
+  std::vector<VolumeGPUData> volumes;
+  std::vector<OptixInstance> instances;
+  unsigned flags = OPTIX_GEOMETRY_FLAG_NONE;
+  for (auto s : slabs) {
+    const float lo = (s.lo - 1) * .5f, hi = (s.hi - 1) * .5f;
+    const OptixAabb aabb{0, 0, lo, 1, 1, hi};
+    auto addr = store.upload(&aabb);
+    OptixBuildInput box{};
+    box.type = OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;
+    box.customPrimitiveArray.aabbBuffers = &addr;
+    box.customPrimitiveArray.numPrimitives = 1;
+    box.customPrimitiveArray.numSbtRecords = 1;
+    box.customPrimitiveArray.flags = &flags;
+    OptixInstance inst{};
+    inst.instanceId = placements.size();
+    inst.sbtOffset = SBT_VOLUME_OFFSET;
+    inst.visibilityMask = VISRTX_MASK_VOLUME;
+    inst.transform[0] = inst.transform[5] = inst.transform[11] = 1;
+    inst.transform[10] = 2;
+    inst.traversableHandle = build(ctx, store, box);
+    instances.push_back(inst);
+    VolumeBindingGPUData binding{int(volumes.size()), s.key.binding};
+    auto &v = volumes.emplace_back();
+    v.bounds = {{0, 0, lo}, {1, 1, hi}};
+    auto &iv = placements.emplace_back();
+    iv.placement = s.key.placement;
+    iv.bindings =
+        reinterpret_cast<VolumeBindingGPUData *>(store.upload(&binding));
+  }
+  FrameGPUData frame{};
+  SpatialFieldGPUData field{};
+  field.roi = {vec3(-100), vec3(100)};
+  frame.registry.fields =
+      reinterpret_cast<SpatialFieldGPUData *>(store.upload(&field));
+  frame.registry.volumes = reinterpret_cast<VolumeGPUData *>(
+      store.upload(volumes.data(), volumes.size()));
+  frame.world.volumeInstances = reinterpret_cast<InstanceVolumeGPUData *>(
+      store.upload(placements.data(), placements.size()));
+  frame.world.numVolumeInstances = placements.size();
+  Params p{};
+  p.intervals = reinterpret_cast<IntervalOutput *>(
+      store.allocate(sizeof(IntervalOutput)));
+  for (int order = 0; order != 2; ++order) {
+    OptixBuildInput input{};
+    input.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
+    input.instanceArray.instances =
+        store.upload(instances.data(), instances.size());
+    input.instanceArray.numInstances = instances.size();
+    frame.world.worldTraversable = build(ctx, store, input);
+    p.frame = reinterpret_cast<FrameGPUData *>(store.upload(&frame));
+    for (auto origin : {0.f, 1.f, 2.5f, 9.f}) {
+      for (auto range : {std::array<float, 2>{0, 10},
+               {1.25f, 4.25f},
+               {0, 2},
+               {0, 1},
+               {2, 2}}) {
+        auto wanted = reference(slabs, origin, range[0], range[1]);
+        for (bool tiny : {false, true}) {
+          p.originZ = origin;
+          p.lower = range[0];
+          p.limit = range[1];
+          p.tiny = tiny;
+          check(optixLaunch(
+              pipeline, nullptr, store.upload(&p), sizeof(p), &sbt, 1, 1, 1));
+          IntervalOutput out;
+          check(cudaMemcpy(
+              &out, p.intervals, sizeof(out), cudaMemcpyDeviceToHost));
+          if (out.count != wanted.size())
+            std::cerr << "interval members: wanted " << wanted.size()
+                      << ", got " << out.count << '\n';
+          require(
+              out.count == wanted.size(), "incomplete or duplicate support");
+          require(!out.invalidHit, "invalid local hit or changed shading RNG");
+          for (size_t i = 0; i < wanted.size(); ++i) {
+            auto a = out.members[i], b = wanted[i];
+            require(!(a.key < b.key || b.key < a.key) && a.lo == b.lo
+                    && a.hi == b.hi && a.mixed == b.mixed
+                    && a.replay == b.replay,
+                "segment or active-set mismatch");
+          }
+        }
+      }
+    }
+    std::reverse(instances.begin(), instances.end());
+  }
+}
+
+void run(bool intervals)
 {
   check(cudaFree(nullptr));
   check(optixInit());
@@ -385,7 +554,11 @@ void run()
       nonstd::make_scope_exit([&] { optixDeviceContextDestroy(ctx); });
   Storage storage;
   OptixShaderBindingTable sbt{};
-  auto pipeline = makePipeline(ctx, storage, sbt);
+  auto pipeline = makePipeline(ctx, storage, sbt, intervals);
+  if (intervals) {
+    runIntervals(ctx, storage, pipeline, sbt);
+    return;
+  }
   auto worlds = makeWorlds(ctx, storage);
   DeviceBuffer args;
   check(args.tryReserve(sizeof(Params)));
@@ -632,10 +805,10 @@ void run()
 }
 } // namespace
 
-int main()
+int main(int argc, char **argv)
 {
   try {
-    run();
+    run(argc == 2 && std::string(argv[1]) == "--intervals");
   } catch (const std::exception &e) {
     std::cerr << "MixedVolumeTrace: " << e.what() << '\n';
     return 1;

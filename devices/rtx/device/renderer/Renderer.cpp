@@ -547,15 +547,18 @@ void Renderer::initOptixPipeline()
 
   {
     const auto missNames = missSbtNames();
-    m_missPGs.resize(missNames.size());
+    assert(missNames.size() <= SBT_VOLUME_INTERVAL_RAY);
+    m_missPGs.resize(missNames.size() + 1);
 
-    int i = 0;
-    for (const auto &missName : missNames) {
+    for (size_t i = 0; i < m_missPGs.size(); ++i) {
       OptixProgramGroupOptions pgOptions = {};
       OptixProgramGroupDesc pgDesc = {};
       pgDesc.kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
-      pgDesc.miss.module = shadingModule;
-      pgDesc.miss.entryFunctionName = missName.c_str();
+      // The interval query must not run a renderer-specific miss payload.
+      if (i < missNames.size()) {
+        pgDesc.miss.module = shadingModule;
+        pgDesc.miss.entryFunctionName = missNames[i].c_str();
+      }
 
       sizeof_log = sizeof(log);
       OPTIX_CHECK(optixProgramGroupCreate(state.optixContext,
@@ -564,7 +567,7 @@ void Renderer::initOptixPipeline()
           &pgOptions,
           log,
           &sizeof_log,
-          &m_missPGs[i++]));
+          &m_missPGs[i]));
     }
 
     if (sizeof_log > 1)
@@ -576,8 +579,9 @@ void Renderer::initOptixPipeline()
   {
     auto hitgroupNames = hitgroupSbtNames();
 
+    assert(hitgroupNames.size() <= SBT_VOLUME_INTERVAL_RAY);
     m_hitgroupPGs.resize(
-        hitgroupNames.size() * NUM_SBT_PRIMITIVE_INTERSECTOR_ENTRIES);
+        hitgroupNames.size() * NUM_SBT_PRIMITIVE_INTERSECTOR_ENTRIES + 1);
 
     for (size_t rayType = 0; rayType < hitgroupNames.size(); ++rayType) {
       const auto &names = hitgroupNames[rayType];
@@ -645,6 +649,25 @@ void Renderer::initOptixPipeline()
               : names.lightProxyClosestHit.c_str(),
           nullptr);
     }
+  }
+
+  // One shared hit group for the volume-only interval row.
+  {
+    auto module = state.intersectionModules.customIntersectors;
+    OptixProgramGroupDesc desc{};
+    desc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    desc.hitgroup.moduleIS = desc.hitgroup.moduleAH = module;
+    desc.hitgroup.entryFunctionNameIS = "__intersection__volume";
+    desc.hitgroup.entryFunctionNameAH = "__anyhit__volumeInterval";
+    OptixProgramGroupOptions options{};
+    sizeof_log = sizeof(log);
+    OPTIX_CHECK(optixProgramGroupCreate(state.optixContext,
+        &desc,
+        1,
+        &options,
+        log,
+        &sizeof_log,
+        &m_hitgroupPGs.back()));
   }
 
   // Callables
@@ -1231,6 +1254,7 @@ void Renderer::initOptixPipeline()
       OPTIX_CHECK(optixSbtRecordPackHeader(pg, &rec));
       missRecords.push_back(rec);
     }
+    missRecords.resize(SBT_VOLUME_INTERVAL_RAY + 1, missRecords.back());
     m_missRecordsBuffer.upload(missRecords);
     m_sbt.missRecordBase = (CUdeviceptr)m_missRecordsBuffer.ptr();
     m_sbt.missRecordStrideInBytes = sizeof(MissRecord);
@@ -1242,6 +1266,11 @@ void Renderer::initOptixPipeline()
       OPTIX_CHECK(optixSbtRecordPackHeader(hpg, &rec));
       hitgroupRecords.push_back(rec);
     }
+    // Pad unreachable slots with the last (interval) record. This preserves
+    // the query's fixed SBT index even for renderers without a shadow row.
+    hitgroupRecords.resize(
+        hitgroupSbtRowOffset(SBT_VOLUME_INTERVAL_RAY) + SBT_VOLUME_OFFSET + 1,
+        hitgroupRecords.back());
     m_hitgroupRecordsBuffer.upload(hitgroupRecords);
     m_sbt.hitgroupRecordBase = (CUdeviceptr)m_hitgroupRecordsBuffer.ptr();
     m_sbt.hitgroupRecordStrideInBytes = sizeof(HitgroupRecord);

@@ -48,6 +48,10 @@ enum : uint32_t
   NUM_SBT_PRIMITIVE_INTERSECTOR_ENTRIES
 };
 
+// Renderer-specific primary/shadow rows are followed by a common query row.
+// Only its volume slot is reachable (VISRTX_MASK_VOLUME).
+constexpr uint32_t SBT_VOLUME_INTERVAL_RAY = 2;
+
 // Shared by the host record builder and the device trace. The instance's
 // primitive-class offset selects a record relative to this row base.
 #ifdef __CUDACC__
