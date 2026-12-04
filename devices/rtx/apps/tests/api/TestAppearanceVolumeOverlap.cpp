@@ -3,73 +3,13 @@
 
 #include <anari/anari_cpp/ext/std.h>
 #include <anari/ext/visrtx/makeVisRTXDevice.h>
-#include "RendererFogSupport.h"
+#include "VolumeOverlapFixture.h"
 
 #include <initializer_list>
 
 namespace {
 using namespace visrtx::fogtest;
 constexpr Vec3 RED{1, 0, 0}, BLUE{0, 0, 1};
-
-anari::Volume slab(anari::Device d, Vec3 color, float alpha, unsigned id)
-{
-  constexpr int nz = 65;
-  auto a = anari::newArray3D(d, ANARI_FLOAT32, 2, 2, nz);
-  {
-    ArrayMapping<float> m(d, a);
-    for (int i = 0; i < 4 * nz; ++i)
-      m.data()[i] = float(i / 4) / (nz - 1);
-  }
-  auto f = anari::newObject<anari::SpatialField>(d, "structuredRegular");
-  anari::setAndReleaseParameter(d, f, "data", a);
-  anari::setParameter(d, f, "origin", Vec3{-1, -1, 0});
-  anari::setParameter(d, f, "spacing", Vec3{2, 2, 1.f / (nz - 1)});
-  anari::commitParameters(d, f);
-  auto v = anari::newObject<anari::Volume>(d, "transferFunction1D");
-  anari::setAndReleaseParameter(d, v, "value", f);
-  anari::setParameter(d, v, "color", color);
-  anari::setParameter(d, v, "opacity", alpha);
-  anari::setParameter(d, v, "id", id);
-  anari::commitParameters(d, v);
-  return v;
-}
-
-anari::Instance place(anari::Device d,
-    std::initializer_list<anari::Volume> slots,
-    float entry,
-    float length,
-    unsigned id)
-{
-  auto g = anari::newObject<anari::Group>(d);
-  anari::setParameterArray1D(d, g, "volume", slots.begin(), slots.size());
-  anari::commitParameters(d, g);
-  auto i = anari::newObject<anari::Instance>(d, "transform");
-  anari::setAndReleaseParameter(d, i, "group", g);
-  const float transform[] = {
-      1, 0, 0, 0, 0, 1, 0, 0, 0, 0, length, 0, 0, 0, entry, 1};
-  anari::setParameter(d, i, "transform", ANARI_FLOAT32_MAT4, transform);
-  anari::setParameter(d, i, "id", id);
-  anari::commitParameters(d, i);
-  return i;
-}
-
-anari::Surface plane(anari::Device d, float opacity)
-{
-  auto g = anari::newObject<anari::Geometry>(d, "quad");
-  const Vec3 positions[] = {
-      {-1, -1, 1.5f}, {-1, 1, 1.5f}, {1, 1, 1.5f}, {1, -1, 1.5f}};
-  anari::setParameterArray1D(d, g, "vertex.position", positions, 4);
-  anari::commitParameters(d, g);
-  auto m = anari::newObject<anari::Material>(d, "matte");
-  anari::setParameter(d, m, "color", Vec3{});
-  anari::setParameter(d, m, "opacity", opacity);
-  anari::commitParameters(d, m);
-  auto s = anari::newObject<anari::Surface>(d);
-  anari::setAndReleaseParameter(d, s, "geometry", g);
-  anari::setAndReleaseParameter(d, s, "material", m);
-  anari::commitParameters(d, s);
-  return s;
-}
 
 int run(anari::Device d, const char *renderer)
 {
@@ -110,7 +50,8 @@ int run(anari::Device d, const char *renderer)
                    float red,
                    float blue,
                    float alpha,
-                   unsigned id) {
+                   unsigned id,
+                   float tolerance = .01f) {
     anari::setParameterArray1D(
         d, w, "instance", instances.begin(), instances.size());
     anari::commitParameters(d, w);
@@ -121,7 +62,7 @@ int run(anari::Device d, const char *renderer)
     const Vec4 expected{red, 0, blue, alpha};
     bool ok = object == id;
     for (int i = 0; i < 4; ++i)
-      ok &= std::abs(p[i] - expected[i]) <= .01f;
+      ok &= std::abs(p[i] - expected[i]) <= tolerance;
     if (alpha == 0.f)
       ok &= p == Vec4{};
     else
@@ -191,7 +132,38 @@ int run(anari::Device d, const char *renderer)
   anari::setParameter(d, blue, "opacity", .003f);
   anari::commitParameters(d, red);
   anari::commitParameters(d, blue);
-  check("below visibility threshold", {a, b}, 0, 0, 0, ~0u);
+  if (std::strcmp(renderer, "interactive") == 0) {
+    // Faint Interactive TF appearance contributes below the first-hit
+    // metadata threshold, regardless of whether the world has an emitter.
+    const float redSigma = -std::log1p(-.002f);
+    const float blueSigma = -std::log1p(-.003f);
+    const float total = -std::expm1(-(redSigma + blueSigma));
+    const float redShare = redSigma / (redSigma + blueSigma);
+    check("below first-hit threshold",
+        {a, b}, total * redShare, total * (1 - redShare), total, ~0u, .00002f);
+  } else {
+    check("below first-hit threshold", {a, b}, 0, 0, 0, ~0u);
+  }
+  // Twelve unit slabs exceed the inline capacity. Saturation would hide
+  // dropped or duplicated reports, so use a dilute red/blue mixture.
+  anari::setParameter(d, red, "opacity", .04f);
+  anari::setParameter(d, blue, "opacity", .08f);
+  anari::commitParameters(d, red);
+  anari::commitParameters(d, blue);
+  auto many = place(d,
+      {red, blue, red, blue, red, blue, red, blue, red, blue, red, blue},
+      1,
+      1,
+      17);
+  const ObjectOwner manyOwner(d, many);
+  const float total = 1 - std::pow(.96f * .92f, 6);
+  const float redShare = std::log(.96f) / (std::log(.96f) + std::log(.92f));
+  check("dense replay",
+      {many},
+      total * redShare,
+      total * (1 - redShare),
+      total,
+      2);
   return failures;
 }
 } // namespace

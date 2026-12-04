@@ -214,11 +214,12 @@ void checkPublished(anari::Frame frame)
         "original group slots including skipped null slot");
   }
 }
-Pixel render(
-    anari::Device d, anari::World w, anari::Renderer r, anari::Camera c)
+void configureFrame(anari::Device d,
+    anari::Frame f,
+    anari::World w,
+    anari::Renderer r,
+    anari::Camera c)
 {
-  auto f = anari::newObject<anari::Frame>(d);
-  const ObjectOwner owner(d, f);
   anari::setParameter(d, f, "size", UVec2{1, 1});
   anari::setParameter(d, f, "channel.color", ANARI_FLOAT32_VEC4);
   anari::setParameter(d, f, "channel.depth", ANARI_FLOAT32);
@@ -228,6 +229,14 @@ Pixel render(
   anari::setParameter(d, f, "renderer", r);
   anari::setParameter(d, f, "world", w);
   anari::commitParameters(d, f);
+}
+Pixel render(
+    anari::Device d, anari::Frame f, anari::Renderer switchTo = nullptr)
+{
+  if (switchTo) {
+    anari::setParameter(d, f, "renderer", switchTo);
+    anari::commitParameters(d, f);
+  }
   anari::render(d, f);
   anari::wait(d, f);
   checkPublished(f);
@@ -266,7 +275,9 @@ void run(anari::Device d)
   auto debug = anari::newObject<anari::Renderer>(d, "debug");
   const ObjectOwner deo(d, debug);
   anari::setParameter(d, debug, "method", "isvol");
-  for (auto r : {q, i, debug}) {
+  auto test = anari::newObject<anari::Renderer>(d, "test");
+  const ObjectOwner testOwner(d, test);
+  for (auto r : {q, i, debug, test}) {
     anari::setParameter(d, r, "denoise", false);
     anari::setParameter(d, r, "background", Vec4{});
     anari::setParameter(d, r, "ambientRadiance", 0.f);
@@ -274,6 +285,9 @@ void run(anari::Device d)
   }
 
   Assembly live(d, nullptr, nullptr, 1, nullptr);
+  auto liveFrame = anari::newObject<anari::Frame>(d);
+  const ObjectOwner liveFrameOwner(d, liveFrame);
+  configureFrame(d, liveFrame, live.w, q, c);
   auto compare = [&](const char *stage,
                      anari::Surface surf,
                      anari::Volume vol,
@@ -282,7 +296,10 @@ void run(anari::Device d)
                      Builds expected) {
     fprintf(stderr, "[%s]\n", stage);
     builds = {};
-    auto diag = render(d, live.w, debug, c);
+    // The last renderer was Quality. Publish the world edit without touching
+    // any frame parameter; recommitting the frame could mask a stale world.
+    const auto afterWorldEdit = render(d, liveFrame);
+    auto diag = render(d, liveFrame, debug);
     check(builds.surfaces == expected.surfaces,
         "unrelated or missing surface GAS build");
     check(builds.volumes == expected.volumes,
@@ -328,17 +345,26 @@ void run(anari::Device d)
           "public bounds include farthest transformed content");
     }
     check(builds.world == 1, "one shared world build on update");
-    const std::array<anari::Renderer, 3> renderers = {q, i, q};
-    std::array<Pixel, 3> actual;
-    for (size_t n = 0; n < actual.size(); ++n)
-      actual[n] = render(d, live.w, renderers[n], c);
+    const std::array<anari::Renderer, 6> renderers = {q, debug, test, q, i, q};
+    std::array<Pixel, 6> actual;
+    actual[0] = afterWorldEdit;
+    actual[1] = diag;
+    for (size_t n = 2; n < actual.size(); ++n)
+      actual[n] = render(d, liveFrame, renderers[n]);
+    // The Test estimator visualizes the camera direction, not the world.
+    check(actual[2].color == Vec4{0, 0, 1, 1} && actual[2].object == ~0u
+            && actual[2].instance == ~0u,
+        "Test estimator ignores surfaces, volumes and proxies");
     check(builds.world == 1, "renderer switch did not rebuild world TLAS");
     // Build the oracle only after all live observations. Creating its objects
     // advances device-wide timestamps; it must not repair stale live state.
     Assembly fresh(d, surf, vol, dz, light);
+    auto freshFrame = anari::newObject<anari::Frame>(d);
+    const ObjectOwner freshFrameOwner(d, freshFrame);
+    configureFrame(d, freshFrame, fresh.w, q, c);
     for (size_t n = 0; n < actual.size(); ++n) {
       const auto &p = actual[n];
-      auto ref = render(d, fresh.w, renderers[n], c);
+      auto ref = render(d, freshFrame, n == 0 ? nullptr : renderers[n]);
       check(p.color == ref.color && p.depth == ref.depth
               && p.object == ref.object && p.instance == ref.instance,
           "updated vs freshly assembled world after renderer switch");

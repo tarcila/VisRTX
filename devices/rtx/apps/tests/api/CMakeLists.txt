@@ -165,6 +165,15 @@ make_test(TestEmissiveGeometryLight)
 add_executable(BenchmarkCudaOrdering BenchmarkCudaOrdering.cu)
 target_link_libraries(BenchmarkCudaOrdering PRIVATE CUDA::cudart)
 set_target_properties(BenchmarkCudaOrdering PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+# Manual only: use the headers and device library from the same revision.
+add_executable(BenchmarkVolumeOverlap EXCLUDE_FROM_ALL BenchmarkVolumeOverlap.cpp
+  ../../../device/utility/MemoryAllocation.cpp)
+target_compile_definitions(BenchmarkVolumeOverlap PRIVATE
+  $<TARGET_PROPERTY:anari_library_visrtx,COMPILE_DEFINITIONS>)
+target_include_directories(BenchmarkVolumeOverlap PRIVATE
+  $<TARGET_PROPERTY:anari_library_visrtx,INCLUDE_DIRECTORIES>)
+target_link_libraries(BenchmarkVolumeOverlap PRIVATE anari_library_visrtx
+  anari::anari_static CUDA::cudart visrtx::glm nonstd::scope-lite ${CMAKE_DL_LIBS})
 add_executable(BenchmarkGeometryPreprocessing BenchmarkGeometryPreprocessing.cpp)
 target_link_libraries(BenchmarkGeometryPreprocessing PRIVATE anari_library_visrtx anari::anari_static CUDA::cudart)
 add_executable(TestPreparationStream TestPreparationStream.cpp)
