@@ -316,10 +316,11 @@ __global__ void shortFlights(ShortFlightResult *out)
   ConstantMedium medium{rate, 0, .25f * rate};
   ShortFlightResult result{};
   vec3 albedo;
+  float extinction;
   pcg_init(&ss.rs, 15973541965790003182ull, 54);
   hit.localRay.t.upper = shortFlightCutoff(ss.rs, rate);
   result.distance = detail::woodcockSampleDistance(
-      ss, hit, state, field, albedo, result.collision, nullptr, medium);
+      ss, hit, state, field, albedo, extinction, result.collision, nullptr, medium);
   result.positionZ = state.lastProbeZ;
   result.distanceProbes = medium.probes;
   medium.probes = 0;
@@ -621,9 +622,10 @@ __global__ void evaluate(Result *out, unsigned count)
   ConstantField state;
   ConstantMedium medium{1.f};
   vec3 albedo;
+  float extinction;
   bool collision;
   const float sampled = detail::woodcockSampleDistance(
-      ss, hit, state, field, albedo, collision, nullptr, medium);
+      ss, hit, state, field, albedo, extinction, collision, nullptr, medium);
   vec3 attenuation(1.f);
   detail::woodcockRatioTrackTransmittance(
       ss, hit, state, field, attenuation, medium);
@@ -634,7 +636,7 @@ __global__ void evaluate(Result *out, unsigned count)
   vec3 vacuumT(1.f);
   VolumeMarch vacuumMarch{0.f, 1.f};
   detail::woodcockSampleDistance(
-      ss, hit, state, field, albedo, collision, nullptr, vacuum);
+      ss, hit, state, field, albedo, extinction, collision, nullptr, vacuum);
   detail::woodcockRatioTrackTransmittance(
       ss, hit, state, field, vacuumT, vacuum);
   detail::latticeRayMarchVolume(ss, hit, state, field, vacuumMarch, vacuum);
@@ -647,7 +649,7 @@ __global__ void evaluate(Result *out, unsigned count)
     ConstantMedium dense{1000.f, 0, 1000.f};
     pcg_init(&ss.rs, i + 12345, 54);
     detail::woodcockSampleDistance(
-        ss, hit, state, field, albedo, events[far], nullptr, dense);
+        ss, hit, state, field, albedo, extinction, events[far], nullptr, dense);
     vec3 shadow(1.f);
     detail::woodcockRatioTrackTransmittance(
         ss, hit, state, field, shadow, dense);
@@ -659,7 +661,7 @@ __global__ void evaluate(Result *out, unsigned count)
   state.gap = true;
   ConstantMedium guarded{128.f, 0, 0.f, 2};
   detail::woodcockSampleDistance(
-      ss, hit, state, field, albedo, collision, nullptr, guarded);
+      ss, hit, state, field, albedo, extinction, collision, nullptr, guarded);
   bool continued = guarded.probes != 2;
   guarded.probes = 0;
   state.gap = true;

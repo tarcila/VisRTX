@@ -36,6 +36,40 @@ target_link_libraries(rtx_test_MdlVolumeProperties PRIVATE visrtx::glm)
 target_compile_features(rtx_test_MdlVolumeProperties PRIVATE cxx_std_17)
 add_test(NAME rtx::MdlVolumeProperties COMMAND rtx_test_MdlVolumeProperties)
 
+# Mixed triangle/custom GAS gate. Load the exact sampler PTX objects used by
+# the device, including the build's custom field configuration.
+set(probe_device_dir ${CMAKE_CURRENT_LIST_DIR}/../../../device)
+add_library(MixedVolumeProbe_ptx OBJECT MixedVolumeProbe_ptx.cu)
+add_executable(rtx_test_MixedVolumeTrace test_MixedVolumeTrace.cpp
+  ${probe_device_dir}/utility/MemoryAllocation.cpp)
+foreach(target MixedVolumeProbe_ptx rtx_test_MixedVolumeTrace)
+  target_include_directories(${target} PRIVATE ${probe_device_dir}
+    ${probe_device_dir}/../external/nanovdb/include)
+  target_link_libraries(${target} PRIVATE visrtx::glm
+    OptiX::OptiX anari::anari_headers CUDA::cudart
+    $<$<BOOL:${VISRTX_ENABLE_MDL_SUPPORT}>:libmdl>)
+  target_compile_definitions(${target} PRIVATE GLM_ENABLE_EXPERIMENTAL
+    $<$<BOOL:${VISRTX_ENABLE_MDL_SUPPORT}>:USE_MDL>)
+endforeach()
+set_target_properties(MixedVolumeProbe_ptx PROPERTIES CUDA_PTX_COMPILATION ON
+  CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
+  CUDA_ARCHITECTURES ${VISRTX_MIN_ARCH}-virtual)
+target_compile_options(MixedVolumeProbe_ptx PRIVATE --expt-relaxed-constexpr
+  --extended-lambda --use_fast_math -rdc=true)
+target_link_libraries(rtx_test_MixedVolumeTrace PRIVATE nonstd::scope-lite
+  ${CMAKE_DL_LIBS} CUDA::cuda_driver)
+target_compile_features(rtx_test_MixedVolumeTrace PRIVATE cxx_std_17)
+set(probe_modules MixedVolumeProbe StructuredRegularSampler
+  StructuredRectilinearSampler NvdbRegularSampler NvdbRectilinearSampler
+  CustomFieldSampler)
+foreach(module IN LISTS probe_modules)
+  add_dependencies(rtx_test_MixedVolumeTrace ${module}_ptx)
+  target_compile_definitions(rtx_test_MixedVolumeTrace PRIVATE
+    ${module}_PATH="$<TARGET_OBJECTS:${module}_ptx>")
+endforeach()
+add_test(NAME rtx::MixedVolumeTrace COMMAND rtx_test_MixedVolumeTrace)
+set_tests_properties(rtx::MixedVolumeTrace PROPERTIES TIMEOUT 120)
+
 # GPU unit test using the same compiled RGB kernel as the device library.
 add_executable(rtx_test_RGBExpansion test_RGBExpansion.cpp
   $<TARGET_OBJECTS:visrtx_cuda_rgb_expansion>)

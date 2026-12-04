@@ -390,6 +390,7 @@ VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
     State &samplerState,
     const Field &field,
     vec3 &albedo,
+    float &extinction,
     bool &didScatter,
     vec3 *normal,
     Medium &medium,
@@ -397,6 +398,7 @@ VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
     VolumeCollisionPoint *accepted = nullptr)
 {
   albedo = vec3(0.f);
+  extinction = 0.f;
   didScatter = false;
   if (normal)
     *normal = vec3(0.f);
@@ -464,6 +466,7 @@ VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
         const float σ_r_p = fmaxf(0.f, σ_t_p - σ_min);
         if (σ_r_p * invSigmaResidual > pcg_uniform(&ss.rs)) {
           albedo = co.albedo;
+          extinction = σ_t_p;
           didScatter = true;
           if (accepted)
             *accepted = {p, s};
@@ -486,7 +489,9 @@ VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
         typename Medium::Sample co;
         if (!medium.classify(p, s, co))
           return stopSegment();
+        const float σ_t_p = co.extinction;
         albedo = co.albedo;
+        extinction = σ_t_p;
         didScatter = true;
         if (accepted)
           *accepted = {p, s};
@@ -889,12 +894,13 @@ VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
     State &state,
     const SpatialFieldGPUData &field,
     vec3 &albedo,
+    float &extinction,
     bool &didScatter,
     vec3 *normal)
 {
   return withMedium<State>(hit.localRay, *hit.volume, field, [&](auto &medium) {
     return woodcockSampleDistance(
-        ss, hit, state, field, albedo, didScatter, normal, medium);
+        ss, hit, state, field, albedo, extinction, didScatter, normal, medium);
   });
 }
 template <typename State>

@@ -1,0 +1,137 @@
+// Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "gpu/gpu_objects.h"
+
+// Shared launch ABI. The host fixture includes only this portion of the probe.
+namespace probe {
+enum Kind : unsigned
+{
+  Miss,
+  Surface,
+  Volume
+};
+struct Result
+{
+  Kind kind{Miss};
+  float t{-1.f};
+  unsigned occurrence{~0u};
+  visrtx::vec3 color{-1.f};
+  float extinction{-1.f};
+  unsigned streamTag{~0u};
+  visrtx::vec3 normal{-1.f};
+};
+struct Params
+{
+  OptixTraversableHandle world;
+  const visrtx::FrameGPUData *frame;
+  const visrtx::VolumeGPUData *volume;
+  Result *result;
+  float originZ, limit;
+  unsigned mask, rejectSurface, analytic, seed;
+};
+} // namespace probe
+
+#ifdef __CUDACC__
+#include "gpu/volumeIntegration.h"
+
+using namespace visrtx;
+using namespace probe;
+extern "C" __constant__ Params probeParams;
+
+VISRTX_GLOBAL void __raygen__probe()
+{
+  *probeParams.result = Result{};
+  optixTrace(probeParams.world,
+      make_float3(.25f, .25f, probeParams.originZ),
+      make_float3(0.f, 0.f, 1.f),
+      0.f,
+      probeParams.limit,
+      0.f,
+      OptixVisibilityMask(probeParams.mask),
+      OPTIX_RAY_FLAG_NONE,
+      NUM_SBT_PRIMITIVE_INTERSECTOR_ENTRIES,
+      0,
+      0);
+}
+
+VISRTX_GLOBAL void __miss__probe() {}
+
+VISRTX_GLOBAL void __anyhit__surface()
+{
+  if (probeParams.rejectSurface)
+    optixIgnoreIntersection();
+}
+
+VISRTX_GLOBAL void __closesthit__surface()
+{
+  Result r;
+  r.kind = Surface;
+  r.t = optixGetRayTmax();
+  r.occurrence = optixGetInstanceId();
+  *probeParams.result = r;
+}
+
+VISRTX_GLOBAL void __intersection__probe()
+{
+  // Axial fixture ray: the object-space direction preserves world ray t
+  // through the nonuniform instance scale. Clip both ends of the local slab.
+  const vec3 o = make_vec3(optixGetObjectRayOrigin());
+  const vec3 d = make_vec3(optixGetObjectRayDirection());
+  const float lo = fmaxf(optixGetRayTmin(), -o.z / d.z);
+  const float hi = fminf(optixGetRayTmax(), (1.f - o.z) / d.z);
+  if (!(lo < hi))
+    return;
+
+  const unsigned id = optixGetInstanceId();
+  vec3 albedo(float(id), 0.f, 0.f), normal(0.f);
+  float extinction = 1.f;
+  unsigned tag = id;
+  float t = (.5f - o.z) / d.z;
+  if (!probeParams.analytic) {
+    VolumeHit hit{};
+    hit.localRay = {o, d, {lo, hi}};
+    hit.volume = probeParams.volume;
+    InstanceVolumeGPUData instance{};
+    optixGetWorldToObjectTransformMatrix(&instance.worldToObject[0][0]);
+    hit.instance = &instance;
+    ScreenSample ss{};
+    ss.frameData = probeParams.frame;
+    pcg_init(&ss.rs, probeParams.seed, id);
+    bool scattered = false;
+    MdlVolumeSegmentSample segment;
+    t = sampleDistanceVolume(
+        ss, hit, albedo, extinction, scattered, segment, &normal);
+    if (!scattered)
+      return;
+    tag = unsigned(ss.rs.state >> 32);
+  }
+  if (t < lo || t >= hi)
+    return;
+  optixReportIntersection(t,
+      0,
+      __float_as_uint(albedo.x),
+      __float_as_uint(albedo.y),
+      __float_as_uint(albedo.z),
+      __float_as_uint(extinction),
+      tag,
+      __float_as_uint(normal.x),
+      __float_as_uint(normal.y),
+      __float_as_uint(normal.z));
+}
+
+VISRTX_GLOBAL void __closesthit__volume()
+{
+  *probeParams.result = {Volume,
+      optixGetRayTmax(),
+      optixGetInstanceId(),
+      {__uint_as_float(optixGetAttribute_0()),
+          __uint_as_float(optixGetAttribute_1()),
+          __uint_as_float(optixGetAttribute_2())},
+      __uint_as_float(optixGetAttribute_3()),
+      optixGetAttribute_4(),
+      {__uint_as_float(optixGetAttribute_5()),
+          __uint_as_float(optixGetAttribute_6()),
+          __uint_as_float(optixGetAttribute_7())}};
+}
+#endif

@@ -87,6 +87,7 @@ VISRTX_DEVICE uint32_t volumeCallableIndex(
 VISRTX_DEVICE float sampleDistanceVolume(ScreenSample &ss,
     const VolumeHit &hit,
     vec3 &albedo,
+    float &extinction,
     bool &didScatter,
     MdlVolumeSegmentSample &segment,
     vec3 *normal = nullptr)
@@ -98,11 +99,12 @@ VISRTX_DEVICE float sampleDistanceVolume(ScreenSample &ss,
         &ss,
         &hit,
         &albedo,
+        &extinction,
         &didScatter,
         normal,
         &segment);
   return optixDirectCall<float>(
-      callable, &ss, &hit, &albedo, &didScatter, normal);
+      callable, &ss, &hit, &albedo, &extinction, &didScatter, normal);
 }
 
 VISRTX_DEVICE void ratioTrackTransmittanceVolume(
@@ -245,10 +247,12 @@ VISRTX_DEVICE VolumeDistanceSample sampleDistanceAllVolumes(
       break;
     hit.localRay.t.upper = glm::min(ray.t.upper, hit.localRay.t.upper);
     MdlVolumeSegmentSample segment;
+    float extinction;
     bool didScatter = false;
     const float depth = sampleDistanceVolume(ss,
         hit,
         sample.albedo,
+        extinction,
         didScatter,
         segment,
         needNormal ? &sample.normal : nullptr);

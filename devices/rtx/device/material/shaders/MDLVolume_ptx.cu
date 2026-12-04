@@ -236,12 +236,14 @@ VISRTX_CALLABLE vec3 __direct_callable__volumePointEmission(
 VISRTX_CALLABLE float __direct_callable__volumeSampleDistance(ScreenSample *ss,
     const VolumeHit *hit,
     vec3 *albedo,
+    float *extinction,
     bool *didScatter,
     vec3 *normal,
     MdlVolumeSegmentSample *segment)
 {
   *segment = {};
   *albedo = vec3(0.f);
+  *extinction = 0.f;
   *didScatter = false;
   if (normal)
     *normal = vec3(0.f);
@@ -262,6 +264,7 @@ VISRTX_CALLABLE float __direct_callable__volumeSampleDistance(ScreenSample *ss,
             state,
             field,
             *albedo,
+            *extinction,
             *didScatter,
             normal,
             medium,

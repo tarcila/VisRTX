@@ -1,0 +1,12 @@
+{
+  "integration_name": "overlapping-volume",
+  "integration_root": "/home/tarcila/Code/ANARI/visrtx/overlapping-volume",
+  "nonce": "c74df4c4f95aa9a7a49ddb71eb6bba2bf86da82bec1b7ce2",
+  "repository": {
+    "device": 197,
+    "inode": 67109288,
+    "root": "/home/tarcila/Code/ANARI/visrtx/.jj/repo"
+  },
+  "worker_name": "agent-worker-19-quality-mixed-trace-2-r--8-baseline",
+  "worker_root": "/home/tarcila/Code/ANARI/visrtx/overlapping-volume/.agent-workspaces/quality-mixed-trace/r-/baseline"
+}
