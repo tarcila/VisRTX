@@ -45,16 +45,48 @@ VISRTX_DEVICE int computePixelY(int idy, int checkerboardID)
   return checkerboardID < 0 ? idy : idy * 2 + ((checkerboardID >> 1) & 0x1);
 }
 
+// Reset in the submitted raygen, not in host setup: a rejected optixLaunch
+// must leave both directly mapped IDs/depth and lazy AOV accumulators intact.
+VISRTX_DEVICE void resetPixel(const FrameGPUData &frame, size_t idx)
+{
+  const auto &b = frame.fb.buffers;
+  b.colorAccumulation[idx] = vec4(0.f);
+  b.lumStats[idx] = {vec3(0.f), vec3(0.f), 0.f};
+  if (b.trimTopK) {
+    const int trim = frame.renderer.fireflyFilterTrim;
+    for (int i = 0; i < trim; ++i)
+      b.trimTopK[idx * trim + i] = vec4(0.f, 0.f, 0.f, -1.f);
+  }
+  if (b.depth)
+    b.depth[idx] = FLT_MAX;
+  if (b.primID)
+    b.primID[idx] = ~0u;
+  if (b.objID)
+    b.objID[idx] = ~0u;
+  if (b.instID)
+    b.instID[idx] = ~0u;
+  if (b.albedo)
+    b.albedo[idx] = vec3(0.f);
+  if (b.normal)
+    b.normal[idx] = vec3(0.f);
+}
+
 VISRTX_DEVICE ScreenSample createScreenSample(const FrameGPUData &frameData)
 {
   ScreenSample ss;
-
-  // random state //
 
   const auto launchIdx = optixGetLaunchIndex();
   const int x = computePixelX(launchIdx.x, frameData.fb.checkerboardID);
   const int y = computePixelY(launchIdx.y, frameData.fb.checkerboardID);
   const int w = frameData.fb.size.x;
+  if (frameData.resetAccumulation) {
+    // Phase zero owns the entire 2x2 block. Clear even the pixels that
+    // won't be traced until later phases; no other lane touches this block.
+    const unsigned side = frameData.fb.checkerboardID == 0 ? 2u : 1u;
+    for (unsigned py = y; py < y + side && py < frameData.fb.size.y; ++py)
+      for (unsigned px = x; px < x + side && px < frameData.fb.size.x; ++px)
+        resetPixel(frameData, size_t(py) * w + px);
+  }
   // Hash the pixel/frame keys before PCG seeding. Adjacent PCG streams with
   // tiny seeds expose visible structure when AO consumes only a few samples.
   const uint64_t pixelLinear = uint64_t(y) * uint64_t(w) + uint64_t(x);

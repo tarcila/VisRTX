@@ -1148,6 +1148,7 @@ struct FramebufferGPUData
 struct FrameGPUData
 {
   float mdlAnimationTime;
+  bool resetAccumulation;
   FramebufferGPUData fb;
   RendererGPUData renderer;
   WorldGPUData world;

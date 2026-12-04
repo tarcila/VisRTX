@@ -29,6 +29,7 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include <cuda_runtime_api.h>
 #include <cmath>
 #include "Frame.h"
 #include "gpu/gpu_tonemap.h"
@@ -40,10 +41,6 @@
 #include <glm/ext/vector_float4.hpp>
 #include <glm/gtc/packing.hpp>
 #include <random>
-// thrust
-#include <cuda_runtime_api.h>
-#include <thrust/device_ptr.h>
-#include <thrust/fill.h>
 
 namespace visrtx {
 
@@ -432,11 +429,13 @@ __global__ void resolveVec3Channel(const vec3 *__restrict__ accum,
 
 Frame::Frame(DeviceGlobalState *d) : helium::BaseFrame(d), m_denoiser(d)
 {
-  // Preparation can reject the first render before newFrame() initializes it.
+  // A submission can be rejected before the first frame.
   data().fb.frameID = 0;
+  data().fb.checkerboardID = -1;
   data().mdlAnimationTime = 0.f;
   data().fb.checkerboardID = -1;
   cudaEventCreate(&m_eventStart);
+  cudaEventCreate(&m_submissionStart);
   cudaEventCreate(&m_eventEnd);
 
   cudaEventRecord(m_eventStart, d->stream);
@@ -448,6 +447,7 @@ Frame::~Frame()
   wait();
 
   cudaEventDestroy(m_eventStart);
+  cudaEventDestroy(m_submissionStart);
   cudaEventDestroy(m_eventEnd);
 }
 
@@ -709,8 +709,6 @@ void Frame::renderFrame()
       || m_denoiseUsingNormal != wasDenoisingUsingNormal)
     this->finalize();
 
-  m_frameMappedOnce = false;
-
   instrument::rangePush("frame + map");
   instrument::rangePush("Frame::renderFrame()");
   instrument::rangePush("frame setup");
@@ -723,13 +721,13 @@ void Frame::renderFrame()
   if (!m_nextFrameReset && sampleLimit > 0 && hd.fb.frameID >= sampleLimit)
     return;
 
-  m_hasFrameDuration = false;
-  cudaEventRecord(m_eventStart, state.stream);
+  cudaEventRecord(m_submissionStart, state.stream);
 
   // A registry update may move the MDL volume section. Build the pipeline
   // before publishing its section base in this launch's frame data.
   const auto pipeline = m_renderer->pipeline();
   if (!pipeline) {
+    m_hasFrameDuration = false;
     // The build reported its error. A cached failure must stay silent and
     // leave any pending accumulation reset for newFrame() on a real launch.
     instrument::rangePop(); // frame setup
@@ -744,7 +742,7 @@ void Frame::renderFrame()
 
   // The TRIM top-k buffer is `trim` times the color buffer, so allocate it only
   // while that mode is active. trim is a renderer parameter, hence resolved
-  // here rather than in finalize(). newFrame() clears it on accumulation reset.
+  // here rather than in finalize(). Raygen clears it on accumulation reset.
   if (hd.renderer.fireflyFilterMode == FireflyFilterMode::TRIM) {
     m_trimTopK.reserve(
         numPixels() * size_t(hd.renderer.fireflyFilterTrim) * sizeof(vec4));
@@ -775,9 +773,16 @@ void Frame::renderFrame()
   instrument::rangePop(); // frame setup
   instrument::rangePush("render all frames");
 
-  instrument::rangePush("Frame::newFrame()");
-  newFrame();
-  instrument::rangePop(); // Frame::newFrame()
+  const int previousFrameID = hd.fb.frameID;
+  const int previousCheckerboardID = hd.fb.checkerboardID;
+  hd.resetAccumulation = m_nextFrameReset;
+  if (m_nextFrameReset) {
+    hd.fb.frameID = 0;
+    hd.fb.checkerboardID = checkerboarding() ? 0 : -1;
+  } else {
+    hd.fb.checkerboardID =
+        checkerboarding() ? (previousCheckerboardID + 1) & 3 : -1;
+  }
 
   instrument::rangePush("Frame::upload()");
   upload();
@@ -788,9 +793,7 @@ void Frame::renderFrame()
   // producers before tracing.
   const auto publication = cudaStreamSynchronize(nullptr);
   if (publication != cudaSuccess) {
-    // newFrame() already advanced the checkerboard phase and may have cleared
-    // accumulation buffers. Restart rather than consuming an unrendered tile
-    // or restoring counters over buffers whose previous contents are gone.
+    // A CUDA publication failure restarts the entire checkerboard cycle.
     m_nextFrameReset = true;
     reportMessage(ANARI_SEVERITY_ERROR,
         "skipping render after GPU publication failure: %s",
@@ -802,17 +805,36 @@ void Frame::renderFrame()
   }
 
   instrument::rangePush("optixLaunch()");
-  OPTIX_CHECK(optixLaunch(pipeline,
+  const auto launch = optixLaunch(pipeline,
       state.stream,
       (CUdeviceptr)deviceData(),
       payloadBytes(),
       sbt,
       checkerboarding() ? (hd.fb.size.x + 1) / 2 : hd.fb.size.x,
       checkerboarding() ? (hd.fb.size.y + 1) / 2 : hd.fb.size.y,
-      1));
+      1);
   instrument::rangePop(); // optixLaunch()
+  if (launch != OPTIX_SUCCESS) {
+    // No raygen ran. Leave the last published frame mappable and retry the
+    // same accumulation reset or checkerboard tile on the next submission.
+    hd.fb.frameID = previousFrameID;
+    hd.fb.checkerboardID = previousCheckerboardID;
+    instrument::rangePop(); // render all frames
+    instrument::rangePop(); // Frame::renderFrame()
+    instrument::rangePop(); // frame + map
+    reportMessage(ANARI_SEVERITY_ERROR,
+        "optixLaunch failed with code %s",
+        optixGetErrorName(launch));
+    return;
+  }
 
-  // Increment frameID after rendering completes
+  std::swap(m_eventStart, m_submissionStart);
+  m_frameMappedOnce = false;
+  m_nextFrameReset = false;
+  m_mdlAnimationTimeChanged = false;
+  m_frameChanged = false;
+
+  // Count only samples from an accepted launch.
   if (checkerboarding())
     hd.fb.frameID += int(hd.fb.checkerboardID == 3);
   else
@@ -1192,86 +1214,6 @@ void Frame::checkAccumulationReset()
     }
   }
   m_nextFrameReset |= m_mdlAnimationTimeChanged;
-}
-
-void Frame::newFrame()
-{
-  auto &hd = data();
-  if (m_nextFrameReset) {
-    m_mdlAnimationTimeChanged = false;
-    hd.fb.frameID = 0;
-    hd.fb.checkerboardID = checkerboarding() ? 0 : -1;
-    m_nextFrameReset = false;
-
-    // Reset buffers if needed
-    const bool channelPrimID = m_primIDType == ANARI_UINT32;
-    const bool channelObjID = m_objIDType == ANARI_UINT32;
-    const bool channelInstID = m_instIDType == ANARI_UINT32;
-    const bool channelAlbedo =
-        m_denoiseUsingAlbedo || (m_albedoType != ANARI_UNKNOWN);
-    const bool channelNormal =
-        m_denoiseUsingNormal || (m_normalType != ANARI_UNKNOWN);
-
-    const bool channelDepth = m_depthType == ANARI_FLOAT32 || channelPrimID
-        || channelObjID || channelInstID;
-
-    // Always clear the color accumulation buffer
-    thrust::fill_n(thrust::device_pointer_cast(m_accumColor.ptrAs<vec4>()),
-        numPixels(),
-        vec4(0.0f));
-    thrust::fill_n(
-        thrust::device_pointer_cast(m_lumStats.ptrAs<PixelLumStats>()),
-        numPixels(),
-        PixelLumStats{vec3(0.0f), vec3(0.0f), 0.0f});
-    if (hd.renderer.fireflyFilterMode == FireflyFilterMode::TRIM
-        && m_trimTopK.ptrAs<vec4>()) {
-      thrust::fill_n(thrust::device_pointer_cast(m_trimTopK.ptrAs<vec4>()),
-          numPixels() * size_t(hd.renderer.fireflyFilterTrim),
-          vec4(0.0f, 0.0f, 0.0f, -1.0f)); // w<0 marks an empty top-k slot
-    }
-
-    // Conditionally initialize other buffers
-    if (channelDepth) {
-      thrust::fill_n(thrust::device_pointer_cast(m_depthBuffer.dataDevice()),
-          numPixels(),
-          std::numeric_limits<float>::max());
-    }
-
-    if (channelPrimID) {
-      thrust::fill_n(thrust::device_pointer_cast(m_primIDBuffer.dataDevice()),
-          numPixels(),
-          ~0u);
-    }
-
-    if (channelObjID) {
-      thrust::fill_n(thrust::device_pointer_cast(m_objIDBuffer.dataDevice()),
-          numPixels(),
-          ~0u);
-    }
-
-    if (channelInstID) {
-      thrust::fill_n(thrust::device_pointer_cast(m_instIDBuffer.dataDevice()),
-          numPixels(),
-          ~0u);
-    }
-
-    if (channelAlbedo) {
-      thrust::fill_n(thrust::device_pointer_cast(m_accumAlbedo.ptrAs<vec3>()),
-          numPixels(),
-          vec3(0.0f));
-    }
-
-    if (channelNormal) {
-      thrust::fill_n(thrust::device_pointer_cast(m_accumNormal.ptrAs<vec3>()),
-          numPixels(),
-          vec3(0.0f));
-    }
-  } else {
-    hd.fb.checkerboardID =
-        checkerboarding() ? ((hd.fb.checkerboardID + 1) & 0x3) : -1;
-  }
-
-  m_frameChanged = false;
 }
 
 size_t Frame::numPixels() const

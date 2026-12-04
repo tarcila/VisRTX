@@ -85,7 +85,6 @@ struct Frame : public helium::BaseFrame, public DeviceObject<FrameGPUData>
   void wait() const;
   bool checkerboarding() const;
   void checkAccumulationReset();
-  void newFrame();
   void resolveVec3Buffer(const DeviceBuffer &accum,
       HostDeviceArray<uint8_t> &out,
       ANARIDataType type,
@@ -100,7 +99,7 @@ struct Frame : public helium::BaseFrame, public DeviceObject<FrameGPUData>
   bool m_denoiseUsingNormal{false};
   bool m_nextFrameReset{true};
   bool m_mdlAnimationTimeChanged{false};
-  bool m_frameMappedOnce{false}; // NOTE(jda) - for instrumented events
+  bool m_frameMappedOnce{true}; // NOTE(jda) - for instrumented events
 
   bool m_manualAccumulationRestart{false};
   uint64_t m_lastRenderedAccumulationVersion{0};
@@ -141,6 +140,7 @@ struct Frame : public helium::BaseFrame, public DeviceObject<FrameGPUData>
   helium::IntrusivePtr<World> m_world;
 
   cudaEvent_t m_eventStart;
+  cudaEvent_t m_submissionStart;
   cudaEvent_t m_eventEnd;
 
   bool m_hasFrameDuration{false};
