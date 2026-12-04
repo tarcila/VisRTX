@@ -90,7 +90,8 @@ VISRTX_DEVICE float sampleDistanceVolume(ScreenSample &ss,
     float &extinction,
     bool &didScatter,
     MdlVolumeSegmentSample &segment,
-    vec3 *normal = nullptr)
+    vec3 *normal = nullptr,
+    bool scoreEmission = true)
 {
   const auto callable =
       volumeCallableIndex(ss, hit, VolumeShaderEntryPoints::SampleDistance);
@@ -102,7 +103,8 @@ VISRTX_DEVICE float sampleDistanceVolume(ScreenSample &ss,
         &extinction,
         &didScatter,
         normal,
-        &segment);
+        &segment,
+        scoreEmission);
   return optixDirectCall<float>(
       callable, &ss, &hit, &albedo, &extinction, &didScatter, normal);
 }
@@ -219,64 +221,34 @@ VISRTX_DEVICE float rayMarchAllVolumes(ScreenSample &ss,
   return depth;
 }
 
-struct VolumeDistanceSample
+// Score independent emission on the prefix that survived the mixed collision
+// query. Survival already accounts for extinction; do not weight by T again.
+VISRTX_DEVICE vec3 scoreVolumeEmission(ScreenSample &ss,
+    Ray ray,
+    const vec3 *coveredReceiver)
 {
-  VolumeEvent event{VolumeEvent::None};
-  float anisotropy{0.f};
-  vec3 albedo{0.f}; // Appearance color or scattering albedo at the event.
-  vec3 emission{0.f};
-  float depth;
-  vec3 normal{0.f};
-  uint32_t objID{~0u};
-  uint32_t instID{~0u};
-};
-
-// Samples the first accepted Woodcock event across intersected volume segments.
-template <typename RAY_TYPE>
-VISRTX_DEVICE VolumeDistanceSample sampleDistanceAllVolumes(
-    ScreenSample &ss, Ray ray, RAY_TYPE type, bool needNormal,
-    const vec3 *coveredReceiver = nullptr)
-{
-  VolumeDistanceSample sample{};
-  sample.depth = ray.t.upper;
-  VolumeHit hit;
-  while (true) {
-    hit.foundHit = false;
-    intersectVolume(ss, ray, type, &hit);
+  vec3 emission(0.f);
+  while (ray.t.lower < ray.t.upper) {
+    VolumeHit hit{};
+    intersectVolume(ss, ray, RayType::PRIMARY, &hit);
     if (!hit.foundHit)
       break;
-    hit.localRay.t.upper = glm::min(ray.t.upper, hit.localRay.t.upper);
-    MdlVolumeSegmentSample segment;
-    float extinction;
-    bool didScatter = false;
-    const float depth = sampleDistanceVolume(ss,
-        hit,
-        sample.albedo,
-        extinction,
-        didScatter,
-        segment,
-        needNormal ? &sample.normal : nullptr);
-    if (!coveredReceiver || !registeredVolumeEmitter(ss.frameData->world, hit)
-        || !outsideVolumeEmitter(hit, *coveredReceiver))
-      sample.emission += segment.emission;
-    if (didScatter) {
-      sample.depth = depth;
-      sample.event = volumeEvent(*hit.volume);
-      sample.anisotropy = hit.volume->type == VolumeType::PRINCIPLED
-          ? hit.volume->data.principled.anisotropy
-          : segment.directionalBias;
-      sample.objID = hit.volume->id;
-      sample.instID = hit.instance->id;
-      break;
+    hit.localRay.t.upper = fminf(hit.localRay.t.upper, ray.t.upper);
+    const float length = hit.localRay.t.upper - hit.localRay.t.lower;
+    if (hit.volume->type == VolumeType::MDL && length > 0.f
+        && (!coveredReceiver || !registeredVolumeEmitter(ss.frameData->world, hit)
+            || !outsideVolumeEmitter(hit, *coveredReceiver))) {
+      const auto &r = hit.localRay;
+      const vec3 p = r.org + r.dir * r.t.lower
+          + r.dir * (length * pcg_uniform(&ss.rs));
+      emission += length * optixDirectCall<vec3>(
+          volumeCallableIndex(ss, hit, VolumeShaderEntryPoints::PointEmission),
+          &ss, &hit, &p);
     }
-
-    if (ray.t.lower < hit.localRay.t.upper)
-      ray.t.lower = hit.localRay.t.upper;
-    else
+    if (!(ray.t.lower < hit.localRay.t.upper))
       break;
+    ray.t.lower = hit.localRay.t.upper;
   }
-
-  return sample;
+  return emission;
 }
-
 } // namespace visrtx

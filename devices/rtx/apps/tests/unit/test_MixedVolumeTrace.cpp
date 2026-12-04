@@ -177,7 +177,7 @@ std::array<OptixTraversableHandle, 2> makeWorlds(
     inst.transform[11] = i == 1 ? 0 : (i == 0 ? 1 : 1.5f);
     inst.instanceId = 11 + i;
     inst.visibilityMask = 1u << i;
-    inst.sbtOffset = i == 1 ? SBT_TRIANGLE_OFFSET : SBT_CUSTOM_OFFSET;
+    inst.sbtOffset = i == 1 ? SBT_TRIANGLE_OFFSET : SBT_VOLUME_OFFSET;
     inst.traversableHandle = i == 1 ? surface : volume;
   }
   std::array<OptixTraversableHandle, 2> worlds;
@@ -251,6 +251,7 @@ OptixPipeline makePipeline(
   Programs p{ctx};
   p.options.traversableGraphFlags =
       OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING;
+  p.options.numPayloadValues = 5; // production Quality query
   p.options.numAttributeValues = 8; // albedo, extinction, stream tag, normal
   p.options.usesPrimitiveTypeFlags =
       OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE | OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM;
@@ -281,7 +282,13 @@ OptixPipeline makePipeline(
   pg.hitgroup.entryFunctionNameIS = "__intersection__probe";
   auto volume = record(p.group(pg));
   std::vector<Record> hits(2 * NUM_SBT_PRIMITIVE_INTERSECTOR_ENTRIES, surface);
-  hits[NUM_SBT_PRIMITIVE_INTERSECTOR_ENTRIES + SBT_CUSTOM_OFFSET] = volume;
+  hits[NUM_SBT_PRIMITIVE_INTERSECTOR_ENTRIES + SBT_VOLUME_OFFSET] = volume;
+  // Row zero actually runs the shipped intersection and closest-hit programs.
+  pg.hitgroup.moduleCH = p.load(Quality_PATH);
+  pg.hitgroup.entryFunctionNameCH = "__closesthit__qualityVolume";
+  pg.hitgroup.moduleIS = p.load(Intersectors_PATH);
+  pg.hitgroup.entryFunctionNameIS = "__intersection__qualityVolume";
+  hits[SBT_VOLUME_OFFSET] = record(p.group(pg));
   sbt.hitgroupRecordBase = store.upload(hits.data(), hits.size());
   sbt.hitgroupRecordStrideInBytes = sizeof(Record);
   sbt.hitgroupRecordCount = hits.size();
@@ -337,7 +344,8 @@ bool same(const Result &a, const Result &b)
 {
   return a.kind == b.kind && a.t == b.t && a.occurrence == b.occurrence
       && a.color == b.color && a.extinction == b.extinction
-      && a.streamTag == b.streamTag && a.normal == b.normal;
+      && a.streamTag == b.streamTag && a.normal == b.normal
+      && a.binding == b.binding;
 }
 void expect(const Result &r, const Result &want, const char *name)
 {
@@ -447,6 +455,7 @@ void run()
   // Lower bound zero exercises the residual free-flight and acceptance draws.
   const float2 bounds{0.f, .75f};
   VolumeGPUData vol{};
+  vol.bounds = {vec3(0), vec3(1)};
   vol.data.tf1d.opacityBounds =
       reinterpret_cast<float2 *>(storage.upload(&bounds));
   vol.data.tf1d.tfTex = tf.object;
@@ -538,6 +547,67 @@ void run()
             "sampled prefix suppression");
       }
     }
+    // Inspect the real Quality payload with transformed, partly overlapping
+    // occurrences. Use unrelated placement/binding and identical public IDs.
+    const VolumeBindingGPUData bindings[] = {{0, 37}, {0, 41}};
+    auto binding =
+        reinterpret_cast<VolumeBindingGPUData *>(storage.upload(bindings, 2));
+    std::array<InstanceVolumeGPUData, 14> placements{};
+    for (unsigned i : {11u, 13u}) {
+      placements[i].placement = i + 10;
+      placements[i].id = 101;
+      placements[i].bindings = binding + (i == 13);
+      placements[i].worldToObject = mat3x4(1.f);
+      placements[i].worldToObject[2][2] = .25f;
+    }
+    frame.registry.volumes = p.volume;
+    frame.world.volumeInstances = reinterpret_cast<InstanceVolumeGPUData *>(
+        storage.upload(placements.data(), placements.size()));
+    p.quality = true;
+    for (unsigned segment : {0u, 1u}) {
+      p.segment = segment;
+      p.seed = 72;
+      p.originZ = segment ? 2.25f : 0.f;
+      Result firstOrder;
+      for (auto w : worlds) {
+        frame.world.worldTraversable = w;
+        p.frame = reinterpret_cast<FrameGPUData *>(storage.upload(&frame));
+        auto a = trace(5, 1), b = trace(5, 4);
+        require(a.kind == Volume && b.kind == Volume && a.t != b.t
+                && a.occurrence == 21 && a.binding == 37 && b.occurrence == 23
+                && b.binding == 41,
+            "production Quality occurrence");
+        const auto wanted = a.t < b.t ? a : b;
+        const bool custom = family.slot == Slot::SpatialFieldSamplerCustom;
+        require(wanted.streamTag == 0
+                && wanted.color
+                    == (custom ? vec3(.125f, .25f, .5f)
+                               : vec3(.875f, .5f, .25f))
+                && std::abs(wanted.extinction + 4.f * std::log(.25f)) < 1e-4f
+                && glm::length(wanted.normal
+                       - (custom || segment ? vec3(0) : vec3(-1, 0, 0)))
+                    < 1e-5f,
+            "production Quality attributes or shading RNG");
+        if (w == worlds[0])
+          firstOrder = wanted;
+        expect(trace(5, 5),
+            firstOrder,
+            "production winner across traversal orders");
+        expect(trace(std::nextafter(wanted.t, 5.f), 5),
+            wanted,
+            "production prefix");
+        expect(trace(std::nextafter(wanted.t, 0.f), 5),
+            {},
+            "production suppression");
+        ++p.seed;
+        const auto nextSample = trace(5, 5);
+        --p.seed;
+        require(nextSample.kind == Volume && nextSample.t != wanted.t,
+            "successive pixel samples must use different occurrence streams");
+      }
+    }
+    p.quality = false;
+    p.originZ = 0;
     std::cout << family.name
               << ": prefix, suppression, order, attributes passed\n";
   }

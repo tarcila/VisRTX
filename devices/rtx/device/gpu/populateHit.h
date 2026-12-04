@@ -539,10 +539,8 @@ VISRTX_DEVICE void populateHit()
 // checking isLightProxy() therefore gets the sentinel, not a real object's id
 // -- wrong, but not a crash, unlike the null instance/geometry/material
 // pointers.
-VISRTX_DEVICE void populateLightProxyHit()
+VISRTX_DEVICE void populateLightProxyHit(SurfaceHit &hit)
 {
-  auto &hit = ray::rayData<SurfaceHit>();
-
   hit.foundHit = true;
   hit.isFrontFace = true; // the intersector already culled the dark side
   hit.t = ray::t();
@@ -551,6 +549,11 @@ VISRTX_DEVICE void populateLightProxyHit()
   hit.lightProxyUv = vec2(bit_cast<float>(optixGetAttribute_0()),
       bit_cast<float>(optixGetAttribute_1()));
   hit.lightProxyIndex = optixGetAttribute_2();
+}
+
+VISRTX_DEVICE void populateLightProxyHit()
+{
+  populateLightProxyHit(ray::rayData<SurfaceHit>());
 }
 
 } // namespace ray

@@ -625,7 +625,14 @@ void Renderer::initOptixPipeline()
           ch,
           ah);
       makeGroup(SBT_CUSTOM_OFFSET, custom, "__intersection__geometry", ch, ah);
-      makeGroup(SBT_VOLUME_OFFSET, custom, "__intersection__volume", ch, ah);
+      if (names.sampleVolumeEvents) {
+        makeGroup(SBT_VOLUME_OFFSET,
+            custom,
+            "__intersection__qualityVolume",
+            "__closesthit__qualityVolume",
+            nullptr);
+      } else
+        makeGroup(SBT_VOLUME_OFFSET, custom, "__intersection__volume", ch, ah);
       // A proxy has no surface/material; only renderers with a proxy CH may
       // include its visibility bits. Proxies never run the surface any-hit.
       makeGroup(SBT_LIGHT_PROXY_OFFSET,
@@ -1193,7 +1200,7 @@ void Renderer::initOptixPipeline()
         pipelineLinkOptions
             .maxTraceDepth, // Reuse pipeline configured trace depth.
         0, // We don't rely on continuation, but direct calls
-        2, // TBC if 2 is enough
+        2, // IS -> SampleDistance -> custom field sampler (also from state)
         &directCallableStackSizeFromTraversal,
         &directCallableStackSizeFromState,
         &continuationStackSize));

@@ -42,7 +42,8 @@ namespace visrtx {
 static const std::array<HitgroupFunctionNames, 2> g_qualityHitNames = {
     HitgroupFunctionNames{"__closesthit__shading",
         "__anyhit__shading",
-        "__closesthit__lightProxy"},
+        "__closesthit__lightProxy",
+        true},
     HitgroupFunctionNames{"__closesthit__shadow", "__anyhit__shadow"}};
 
 static const auto g_qualityMissNames =

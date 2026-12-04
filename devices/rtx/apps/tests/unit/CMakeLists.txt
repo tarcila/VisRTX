@@ -59,7 +59,7 @@ target_compile_options(MixedVolumeProbe_ptx PRIVATE --expt-relaxed-constexpr
 target_link_libraries(rtx_test_MixedVolumeTrace PRIVATE nonstd::scope-lite
   ${CMAKE_DL_LIBS} CUDA::cuda_driver)
 target_compile_features(rtx_test_MixedVolumeTrace PRIVATE cxx_std_17)
-set(probe_modules MixedVolumeProbe StructuredRegularSampler
+set(probe_modules MixedVolumeProbe Intersectors Quality StructuredRegularSampler
   StructuredRectilinearSampler NvdbRegularSampler NvdbRectilinearSampler
   CustomFieldSampler)
 foreach(module IN LISTS probe_modules)

@@ -57,6 +57,9 @@ struct HitgroupFunctionNames
   // them. Empty means "reuse closestHit", which is correct for ray types that
   // never set a proxy visibility bit and therefore never reach one.
   std::string lightProxyClosestHit;
+  // Mixed Quality row: volumes report a sampled real collision instead of an
+  // interval.
+  bool sampleVolumeEvents{false};
 };
 
 struct Renderer : public Object

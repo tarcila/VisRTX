@@ -87,7 +87,7 @@ VISRTX_DEVICE vec3 sampleVolumeLighting(ScreenSample &ss,
   VolumeHit hit{};
   hit.instance = &w.volumeInstances[e.instance];
   hit.domainIndex = e.domain;
-  hit.volume = &fd.registry.volumes[hit.instance->volumes[e.domain]];
+  hit.volume = &fd.registry.volumes[hit.instance->bindings[e.domain].volume];
   if (excludeContaining && !outsideVolumeEmitter(hit, x))
     return vec3(0.f);
   const auto &box = hit.volume->bounds;
@@ -109,7 +109,7 @@ VISRTX_DEVICE vec3 sampleVolumeLighting(ScreenSample &ss,
   if (!glm::any(glm::greaterThan(j, vec3(0.f))))
     return vec3(0.f);
   double visibility = 1.;
-  if (w.surfacesTraversable) {
+  if (w.worldTraversable) {
     const auto surface = surfaceOrigin == x
         ? connection
         : volumeConnectionGeometry(surfaceOrigin, y);

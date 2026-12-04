@@ -35,6 +35,7 @@
 #include "gpu/gridTraversal.h"
 #include "gpu/intersectPrimitives.h"
 #include "gpu/nvdbTraversal.h"
+#include "gpu/qualityEvent.h"
 #include "gpu/shading_api.h"
 #include "spatial_field/CustomFieldSamplerInline.h"
 
@@ -216,35 +217,27 @@ VISRTX_DEVICE bool rayBoxIntersection(
   return t0 < t1;
 }
 
-VISRTX_DEVICE void intersectVolume()
+// The volume build input has one AABB per binding. Always walk the complete
+// occurrence (bounds intersect ROI), not a callback's primitive interval:
+// empty macrocells and gaps in field support belong to the same process.
+VISRTX_DEVICE bool volumeSupport(const FrameGPUData &fd,
+    const VolumeGPUData &v,
+    const vec3 &org,
+    const vec3 &dir,
+    box1 &t)
 {
-  const auto &ss = ray::screenSample();
-  const auto &frameData = *ss.frameData;
-  const auto &volumeData = ray::volumeData(frameData);
-
-  if (box1 t; rayBoxIntersection(ray::localOrigin(),
-          ray::localDirection(),
-          volumeData.bounds,
-          t.lower,
-          t.upper)) {
-    if (volumeData.field != -1) {
-      const auto &field = ray::fieldData(frameData, volumeData);
-      box1 clip;
-      if (!rayBoxIntersection(ray::localOrigin(),
-              ray::localDirection(),
-              field.roi,
-              clip.lower,
-              clip.upper))
-        return;
-      t.lower = std::max(t.lower, clip.lower);
-      t.upper = std::min(t.upper, clip.upper);
-    }
-    t.lower = std::max(t.lower, ray::tmin());
-    // Only the intersection program still has the incident trace endpoint.
-    t.upper = std::min(t.upper, ray::tmax());
-    if (t.lower < t.upper)
-      reportIntersectionVolume(t);
+  if (!rayBoxIntersection(org, dir, v.bounds, t.lower, t.upper))
+    return false;
+  if (v.field != -1) {
+    box1 roi;
+    if (!rayBoxIntersection(
+            org, dir, ray::fieldData(fd, v).roi, roi.lower, roi.upper))
+      return false;
+    t.lower = fmaxf(t.lower, roi.lower);
+    t.upper = fminf(t.upper, roi.upper);
   }
+  t.lower = fmaxf(t.lower, ray::tmin());
+  return t.lower < t.upper;
 }
 
 #ifdef VISRTX_USE_NEURAL
@@ -1338,7 +1331,61 @@ VISRTX_GLOBAL void __intersection__geometry()
 
 VISRTX_GLOBAL void __intersection__volume()
 {
-  intersectVolume();
+  const auto &fd = *ray::screenSample().frameData;
+  box1 t;
+  if (volumeSupport(fd,
+          ray::volumeData(fd),
+          ray::localOrigin(),
+          ray::localDirection(),
+          t))
+    reportIntersectionVolume(t);
+}
+
+VISRTX_GLOBAL void __intersection__qualityVolume()
+{
+  const auto &ss = ray::screenSample();
+  const auto &fd = *ss.frameData;
+  const auto &volume = ray::volumeData(fd);
+  VolumeHit hit{};
+  hit.volume = &volume;
+  hit.instance = &getVolumeInstanceData(fd, ray::instID());
+  hit.localRay.org = ray::localOrigin();
+  hit.localRay.dir = ray::localDirection();
+  auto &t = hit.localRay.t;
+  if (!volumeSupport(fd, volume, hit.localRay.org, hit.localRay.dir, t))
+    return;
+  // Shrinking tmax only truncates the walk; never reseed or move its entry.
+  t.upper = fminf(t.upper, ray::tmax());
+  if (!(t.lower < t.upper))
+    return;
+  const auto key = ray::rayData<QualityQuery>().segmentKey;
+  auto local = qualityOccurrenceSample(ss, key, ray::volumeOccurrenceKey(fd));
+  vec3 albedo, normal(0.f);
+  float extinction;
+  bool scattered;
+  MdlVolumeSegmentSample segment;
+  const float depth = sampleDistanceVolume(local,
+      hit,
+      albedo,
+      extinction,
+      scattered,
+      segment,
+      uint32_t(key) == 0 ? &normal : nullptr,
+      false);
+  const float anisotropy = volume.type == VolumeType::PRINCIPLED
+      ? volume.data.principled.anisotropy
+      : segment.directionalBias;
+  if (scattered)
+    optixReportIntersection(depth,
+        0,
+        __float_as_uint(albedo.x),
+        __float_as_uint(albedo.y),
+        __float_as_uint(albedo.z),
+        __float_as_uint(extinction),
+        __float_as_uint(normal.x),
+        __float_as_uint(normal.y),
+        __float_as_uint(normal.z),
+        __float_as_uint(anisotropy));
 }
 
 // Analytic area-light proxy intersection (ADR 0009) //////////////////////////

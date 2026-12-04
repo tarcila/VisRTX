@@ -106,6 +106,9 @@ target_link_libraries(TestArrayMapping PRIVATE CUDA::cudart)
 make_test(TestEvictGPUArray)
 make_test(TestMultiThreadedObjectCreation)
 make_test(TestSpheres)
+make_test(TestQualityVolumeOverlap)
+set_tests_properties(TestQualityVolumeOverlap PROPERTIES ENVIRONMENT
+  "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:anari_library_visrtx>:$ENV{LD_LIBRARY_PATH}")
 make_test(TestWorldTraceMasks)
 # Inspect the private records published with a frame, using the build's layout.
 target_compile_definitions(TestWorldTraceMasks PRIVATE

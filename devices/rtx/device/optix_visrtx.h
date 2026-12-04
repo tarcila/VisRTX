@@ -68,7 +68,7 @@
 #endif
 
 constexpr int PAYLOAD_VALUES = 5;
-constexpr int ATTRIBUTE_VALUES = 4;
+constexpr int ATTRIBUTE_VALUES = 8; // Quality albedo, extinction, normal, anisotropy
 
 #define OPTIX_CHECK_REPORT_MESSAGE(call)                                       \
   std::stringstream ss;                                                        \

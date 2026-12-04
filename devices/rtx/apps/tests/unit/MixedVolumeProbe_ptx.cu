@@ -20,6 +20,7 @@ struct Result
   float extinction{-1.f};
   unsigned streamTag{~0u};
   visrtx::vec3 normal{-1.f};
+  unsigned binding{~0u};
 };
 struct Params
 {
@@ -29,10 +30,13 @@ struct Params
   Result *result;
   float originZ, limit;
   unsigned mask, rejectSurface, analytic, seed;
+  bool quality;
+  unsigned segment;
 };
 } // namespace probe
 
 #ifdef __CUDACC__
+#include "gpu/qualityEvent.h"
 #include "gpu/volumeIntegration.h"
 
 using namespace visrtx;
@@ -42,6 +46,31 @@ extern "C" __constant__ Params probeParams;
 VISRTX_GLOBAL void __raygen__probe()
 {
   *probeParams.result = Result{};
+  if (probeParams.quality) {
+    ScreenSample ss{};
+    ss.frameData = probeParams.frame;
+    ss.pixel = {3, 7};
+    pcg_init(&ss.rs, 31, 29);
+    const auto state = ss.rs.state;
+    Ray ray{
+        {.25f, .25f, probeParams.originZ}, {0, 0, 1}, {0, probeParams.limit}};
+    const auto event = traceQualityEvent(ss,
+        ray,
+        probeParams.mask,
+        qualitySegmentKey(probeParams.seed, probeParams.segment));
+    if (event.kind == QualityEventKind::Volume) {
+      const auto &v = event.volume;
+      *probeParams.result = {Volume,
+          v.depth,
+          v.occurrence.placement,
+          v.albedo,
+          v.extinction,
+          unsigned(state != ss.rs.state),
+          v.normal,
+          v.occurrence.binding};
+    }
+    return;
+  }
   optixTrace(probeParams.world,
       make_float3(.25f, .25f, probeParams.originZ),
       make_float3(0.f, 0.f, 1.f),
@@ -100,8 +129,7 @@ VISRTX_GLOBAL void __intersection__probe()
     pcg_init(&ss.rs, probeParams.seed, id);
     bool scattered = false;
     MdlVolumeSegmentSample segment;
-    t = sampleDistanceVolume(
-        ss, hit, albedo, extinction, scattered, segment, &normal);
+    t = sampleDistanceVolume(ss, hit, albedo, extinction, scattered, segment, &normal);
     if (!scattered)
       return;
     tag = unsigned(ss.rs.state >> 32);

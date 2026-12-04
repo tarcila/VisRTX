@@ -40,6 +40,7 @@
 #include "gpu/lightPickPower.h"
 #include "gpu/lightProxyRadiance.h"
 #include "gpu/populateHit.h"
+#include "gpu/qualityEvent.h"
 #include "gpu/renderer/common.h"
 #include "gpu/renderer/fog.h"
 #include "gpu/renderer/shadowTransmittance.h"
@@ -64,6 +65,7 @@ constexpr int RUSSIAN_ROULETTE_START_DEPTH = 3;
 constexpr int RUSSIAN_ROULETTE_START_DEPTH_VOLUME = 1;
 
 DECLARE_FRAME_DATA(frameData)
+
 
 struct SampleDetails
 {
@@ -503,9 +505,32 @@ VISRTX_DEVICE SurfaceLightSample sampleLights(ScreenSample &ss,
       li.hasAreaProxy};
 }
 
+
 VISRTX_GLOBAL void __closesthit__shading()
 {
-  ray::populateHit();
+  auto &event = ray::rayData<QualityQuery>().result;
+  ray::populateSurfaceHit(event.surface);
+  event.kind = QualityEventKind::Surface;
+}
+
+VISRTX_GLOBAL void __closesthit__qualityVolume()
+{
+  auto &event = ray::rayData<QualityQuery>().result;
+  const auto &fd = *ray::screenSample().frameData;
+  event.volume = {{__uint_as_float(optixGetAttribute_0()),
+                      __uint_as_float(optixGetAttribute_1()),
+                      __uint_as_float(optixGetAttribute_2())},
+      __uint_as_float(optixGetAttribute_3()),
+      {__uint_as_float(optixGetAttribute_4()),
+          __uint_as_float(optixGetAttribute_5()),
+          __uint_as_float(optixGetAttribute_6())},
+      ray::t(),
+      ray::volumeData(fd).id,
+      getVolumeInstanceData(fd, ray::instID()).id,
+      ray::volumeOccurrenceKey(fd),
+      volumeEvent(ray::volumeData(fd)),
+      __uint_as_float(optixGetAttribute_7())};
+  event.kind = QualityEventKind::Volume;
 }
 
 VISRTX_GLOBAL void __anyhit__shading()
@@ -513,22 +538,15 @@ VISRTX_GLOBAL void __anyhit__shading()
   ray::cullCutPlane();
 }
 
-VISRTX_GLOBAL void __miss__shading()
-{
-  if (ray::isIntersectingSurfaces()) {
-    auto &hit = ray::rayData<SurfaceHit>();
-    hit.foundHit = false;
-  } else {
-    auto &hit = ray::rayData<VolumeHit>();
-    hit.foundHit = false;
-  }
-}
+VISRTX_GLOBAL void __miss__shading() {}
 
 // Analytic area-light proxy closest-hit (ADR 0009). Separate from
 // __closesthit__shading because a proxy carries no Surface/Material/Geometry.
 VISRTX_GLOBAL void __closesthit__lightProxy()
 {
-  ray::populateLightProxyHit();
+  auto &event = ray::rayData<QualityQuery>().result;
+  ray::populateLightProxyHit(event.surface);
+  event.kind = QualityEventKind::Proxy;
 }
 
 VISRTX_GLOBAL void __closesthit__shadow() {}
@@ -651,6 +669,7 @@ VISRTX_GLOBAL void __raygen__()
     int transparencyDepth = 0;
     bool ownsVolumeEmission = false;
     vec3 volumeReceiver(0.f);
+    uint32_t segment = 0;
     while (bounceDepth < qualityParams.maxRayDepth) {
       const bool isFirstBounce = bounceDepth == 0 && transparencyDepth == 0;
       // A coverage pass-through keeps the camera's direction, so the ray still
@@ -662,26 +681,18 @@ VISRTX_GLOBAL void __raygen__()
       const uint32_t qmcSeed =
           owenBounceSeed(pixelSeed, bounceDepth, transparencyDepth);
 
-      SurfaceHit surfaceHit = {};
-      // Camera rays see proxies of lights whose `visible` is true; continuation
-      // rays see ALL proxies, since hiding a light from the camera must not
-      // remove it from reflections or GI.
-      intersectSurface(ss,
-          ray,
-          RayType::PRIMARY,
-          &surfaceHit,
-          primaryRayOptiXFlags(rendererParams),
-          isCameraRay ? primaryWithVisibleLightsMask()
-                      : secondaryWithAllLightsMask());
+      const uint32_t mask = VISRTX_MASK_VOLUME
+          | (isCameraRay ? primaryWithVisibleLightsMask()
+                         : secondaryWithAllLightsMask());
+      const auto event = traceQualityEvent(
+          ss, ray, mask, qualitySegmentKey(sampleIdx, segment++));
+      const auto &surfaceHit = event.surface;
+      Ray prefix = ray;
+      if (event.kind == QualityEventKind::Volume)
+        prefix.t.upper = event.volume.depth;
+      else if (surfaceHit.foundHit)
+        prefix.t.upper = surfaceHit.t;
 
-      float volumeUpperBound = surfaceHit.foundHit ? surfaceHit.t : ray.t.upper;
-      auto volumeRay = Ray{ray.org, ray.dir, {ray.t.lower, volumeUpperBound}};
-
-      auto volumeSample = sampleDistanceAllVolumes(ss,
-          volumeRay,
-          RayType::PRIMARY,
-          isFirstBounce,
-          ownsVolumeEmission ? &volumeReceiver : nullptr);
       const bool canOwnVolume = frameData.world.numVolumeEmitters
           && bounceDepth + 1 < qualityParams.maxRayDepth;
       const int layers = qualityParams.maxTransparencyDepth - transparencyDepth;
@@ -690,9 +701,12 @@ VISRTX_GLOBAL void __raygen__()
       };
 
       sample.color += applyFogVisibility(
-          sampleContribution * volumeSample.emission, appearanceWeight);
+          sampleContribution * scoreVolumeEmission(ss, prefix,
+              ownsVolumeEmission ? &volumeReceiver : nullptr),
+          appearanceWeight);
 
-      if (volumeSample.event != VolumeEvent::None) {
+      if (event.kind == QualityEventKind::Volume) {
+        const auto &volumeSample = event.volume;
         accumulateValue(sample.opacity, 1.0f, sample.opacity);
 
         // A real event owns first-hit metadata even if it contributes no RGB.
@@ -718,7 +732,6 @@ VISRTX_GLOBAL void __raygen__()
               sampleContribution * volumeSample.albedo, appearanceWeight);
           break;
         }
-
         const vec3 scatterPos = ray.org + ray.dir * volumeSample.depth;
 
         {
@@ -806,7 +819,7 @@ VISRTX_GLOBAL void __raygen__()
       // An area light reached by a ray -- directly by the camera, or by a BSDF
       // continuation off a reflective surface. Handled before any material
       // work: a proxy has no Material to initialize shading from.
-      if (surfaceHit.foundHit && surfaceHit.isLightProxy()) {
+      if (event.kind == QualityEventKind::Proxy) {
         if (isFirstBounce) {
           // Depth so compositing stays sane, but deliberately NOT the ID
           // channels: a light is not a scene object and must not be pickable as
@@ -858,7 +871,7 @@ VISRTX_GLOBAL void __raygen__()
         break;
       }
 
-      if (surfaceHit.foundHit) {
+      if (event.kind == QualityEventKind::Surface) {
         MaterialShadingState shadingState;
         materialInitShading(
             &shadingState, frameData, *surfaceHit.material, surfaceHit);
@@ -1112,7 +1125,7 @@ VISRTX_GLOBAL void __raygen__()
         lastScatterOrigin = ray.org;
       }
 
-      if (!surfaceHit.foundHit) {
+      if (event.kind == QualityEventKind::Miss) {
         // Only never-scattered rays see the visible-only backdrop. Coverage
         // pass-throughs do not increment bounceDepth; reflection/transmission
         // do, and must retain illumination from hidden HDRIs.
