@@ -36,6 +36,15 @@
 
 namespace visrtx {
 
+struct NormalizePerspectiveDirection
+{
+  VISRTX_DEVICE vec3 operator()(const vec3 &dir) const
+  {
+    return normalize(dir);
+  }
+};
+
+template <typename NormalizeDirection = NormalizePerspectiveDirection>
 VISRTX_DEVICE Ray cameraCreateRay(const CameraGPUData &c, vec2 screen, vec2 r)
 {
   Ray ray;
@@ -56,7 +65,7 @@ VISRTX_DEVICE Ray cameraCreateRay(const CameraGPUData &c, vec2 screen, vec2 r)
       ray.dir -= lp;
     }
 
-    ray.dir = normalize(ray.dir);
+    ray.dir = NormalizeDirection{}(ray.dir);
     break;
   }
   case CameraType::ORTHOGRAPHIC: {
@@ -116,6 +125,7 @@ VISRTX_DEVICE Ray rayBufferCreateRay(const CameraGPUData &c, uvec2 pixel)
 // Halton bases 2/3 = pixel jitter, 5/7 = aperture. The first sample overrides
 // pixel jitter with the center, but still samples the aperture at ordinal zero.
 // Ray-buffer cameras bypass both. Pixel seeds are independent of batching.
+template <typename NormalizeDirection = NormalizePerspectiveDirection>
 VISRTX_DEVICE Ray makePrimaryRay(
     ScreenSample &ss, uint32_t sampleIdx, bool centerPixel = false)
 {
@@ -130,7 +140,8 @@ VISRTX_DEVICE Ray makePrimaryRay(
   ss.screen = (centerPixel ? vec2(ss.pixel.x + 0.5f, ss.pixel.y + 0.5f)
                            : vec2(ss.pixel.x + r.x, ss.pixel.y + r.y))
       * ss.frameData->fb.invSize;
-  return cameraCreateRay(ss.frameData->camera, ss.screen, {r.z, r.w});
+  return cameraCreateRay<NormalizeDirection>(
+      ss.frameData->camera, ss.screen, {r.z, r.w});
 }
 
 } // namespace visrtx

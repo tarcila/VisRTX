@@ -74,7 +74,9 @@ VISRTX_DEVICE float surfaceShadowOpacity(ScreenSample &ss, const Ray &r)
 //   static VISRTX_DEVICE constexpr bool appliesFog()
 // saying whether camera-visible surfaces are depth-cued (VISRTX_RENDERER_FOG).
 // Diagnostic policies return false and compile the fog lookups out.
-template <typename ShadingPolicy, typename Scatter = std::nullptr_t>
+template <typename ShadingPolicy,
+    typename NormalizeDirection = NormalizePerspectiveDirection,
+    typename Scatter = std::nullptr_t>
 VISRTX_DEVICE void renderPixel(
     FrameGPUData &frameData, ScreenSample ss, Scatter scatter = nullptr)
 {
@@ -83,7 +85,8 @@ VISRTX_DEVICE void renderPixel(
   for (int i = 0; i < frameData.renderer.numIterations; i++) {
     bool isVeryFirstRay = i == 0 && ss.frameData->fb.frameID == 0;
     const uint32_t sampleIdx = sampleOrdinal(ss.frameData->fb.frameID, i);
-    auto ray = makePrimaryRay(ss, sampleIdx, isVeryFirstRay);
+    auto ray =
+        makePrimaryRay<NormalizeDirection>(ss, sampleIdx, isVeryFirstRay);
     // Visibility clipping may re-origin the traversal ray, but fog measures
     // from the original camera sample (including its sampled lens position).
     const vec3 cameraOrigin = ray.org;

@@ -154,9 +154,12 @@ static Image render(ANARIDevice device,
     const char *rendererType,
     anari::World world,
     anari::Camera cam,
-    const vec4 *cutPlane = nullptr)
+    const vec4 *cutPlane = nullptr,
+    const char *debugMethod = nullptr)
 {
   auto renderer = anari::newObject<anari::Renderer>(device, rendererType);
+  if (debugMethod)
+    anari::setParameter(device, renderer, "method", debugMethod);
   anari::setParameter(device, renderer, "pixelSamples", 1);
   if (cutPlane)
     anari::setParameter(device, renderer, "cutPlane", *cutPlane);
@@ -405,6 +408,20 @@ int main()
   for (const char *renderer :
       {"default", "debug", "fast", "interactive", "quality"})
     ok &= testRenderer(device, world, renderer);
+
+  // Changing only Debug shading must preserve the first perspective hit and
+  // per-ray Far Limit, even for off-axis rays sensitive to normalization.
+  {
+    auto cam = makeCamera(device, "perspective");
+    anari::setParameter(device, cam, "far", CLIP_BETWEEN);
+    anari::commitParameters(device, cam);
+    const auto base = render(device, "debug", world, cam, nullptr, "baseColor");
+    const auto diag = render(device, "debug", world, cam, nullptr, "isvol");
+    ok &= check(base.depth == diag.depth && base.primID == diag.primID,
+        "debug",
+        "baseColor and diagnostic perspective depths and picks match exactly");
+    anari::release(device, cam);
+  }
 
   // Invalid pairs warn and leave the camera unclipped.
   {

@@ -51,6 +51,18 @@ struct VolumeRayData : public VolumeHit
 
 DECLARE_FRAME_DATA(frameData)
 
+// Both Debug paths must see the same perspective hits. Pin the legacy
+// squared-length rounding: changing which square rounds first can move
+// a ray enough to change depth, normals and even the packed base color.
+struct NormalizeDebugDirection
+{
+  VISRTX_DEVICE vec3 operator()(const vec3 &d) const
+  {
+    const float xy = __fmaf_rn(d.x, d.x, __fmul_rn(d.y, d.y));
+    return d * rsqrtf(__fmaf_rn(d.z, d.z, xy));
+  }
+};
+
 struct BaseColorShadingPolicy
 {
   // No proxy deposit here, so camera rays must not be able to reach one.
@@ -242,11 +254,12 @@ VISRTX_GLOBAL void __raygen__()
   const auto method =
       static_cast<DebugMethod>(frameData.renderer.params.debug.method);
   if (method == DebugMethod::BASE_COLOR) {
-    renderPixel<BaseColorShadingPolicy>(frameData, ss);
+    renderPixel<BaseColorShadingPolicy, NormalizeDebugDirection>(frameData, ss);
     return;
   }
 
-  auto ray = makePrimaryRay(ss, 0u, true /*pixel centered*/);
+  auto ray =
+      makePrimaryRay<NormalizeDebugDirection>(ss, 0u, true /*pixel centered*/);
 
   vec3 color{0.f};
   if (vec3 hdri; getBackgroundLight(frameData, ray.dir, hdri)) {
