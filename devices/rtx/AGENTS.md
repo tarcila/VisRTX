@@ -89,7 +89,7 @@ SBT callable slots per material type (one per `SurfaceShaderEntryPoints` value; 
 
 `MaterialGPUData::callableBaseIndex` holds the offset into the callable table. Kernels dispatch shading via `optixDirectCall(callableBaseIndex + SHADE_FN, ...)`.
 
-Spatial field samplers also use callables (`SpatialFieldSamplerEntryPoints`): every field family provides the Woodcock-loop bodies `SampleDistance`, `RatioTrackTransmittance`, `RayMarchVolume`; custom fields add `Init`/`SampleValue`/`SampleNormal`, dispatched callable-in-callable from those loop bodies (built-in families sample inline via ADL instead).
+Spatial field samplers also use callables (`SpatialFieldSamplerEntryPoints`): every field family provides `SampleDistance`, `RatioTrackTransmittance`, `RayMarchVolume`, and `AppearanceSample` (field and transfer-function evaluation at a shared marching position); custom fields add `Init`/`SampleValue`/`SampleNormal`, dispatched callable-in-callable from those loop bodies (built-in families sample inline via ADL instead).
 
 ### Material Parameter Indirection
 
@@ -106,7 +106,7 @@ This is defined in `device/gpu/gpu_objects.h` (`MaterialParameter` struct).
 `World::rebuildWorld()` builds:
 
 - **BLAS** (bottom-level AS): one per geometry primitive type, built from its vertex/index arrays
-- **TLAS** (top-level AS): one for surfaces, one for volumes; instances reference BLAS handles with their transforms
+- **TLAS** (top-level AS): one published world TLAS for surfaces, volumes, and light proxies; transformed instances reference their BLAS handles and visibility masks select the classes each ray can visit (ADR 0012)
 
 After rebuild, `OptixTraversableHandle`s are stored in `WorldGPUData` and passed to kernels via `FrameGPUData`.
 

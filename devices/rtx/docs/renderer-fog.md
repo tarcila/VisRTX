@@ -169,8 +169,9 @@ radiance belongs to the already depth-cued camera surface's shading.
 Misses keep their existing backdrop color and alpha, even with full fog. Depth,
 primitive/object/instance IDs, normals, and albedo retain their existing meanings
 and sampling rules. The independent Renderer Pipelines, callable Material Shader
-interfaces, Light Proxy representation, and separate surface/volume TLASes are
-unchanged. Fog needs no new callable slot or acceleration-structure rebuild.
+interfaces, and Light Proxy representation are unaffected by fog. Fog uses the
+existing [masked world TLAS](adr/0012-single-world-traversal.md); it needs no
+new callable slot or acceleration-structure rebuild.
 
 ## Commit and invalid inputs
 
