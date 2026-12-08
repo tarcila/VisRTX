@@ -139,16 +139,20 @@ VISRTX_GLOBAL void __raygen__appearanceProbe()
     pcg_uniform(&stream);
   out.expectedState = stream.state;
   if (probeParams.legacy) {
+    VolumeMarchColors colors;
     out.depth = rayMarchAllVolumes(ss,
         ray,
         0,
         ray.t.upper,
         1.f,
-        out.color,
+        colors,
         out.alpha,
+        nullptr,
         out.object,
         out.instance,
-        &out.normal);
+        &out.normal,
+        nullptr);
+    out.color = colors.appearance;
   } else {
     const auto result = marchAppearance(ss, ray, 1.f, true);
     out.color = result.color;

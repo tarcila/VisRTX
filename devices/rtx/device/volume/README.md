@@ -27,15 +27,15 @@ the scattering coefficient is extinction times `scattering`.
 A negative or nonfinite **sample** contributes no extinction at that point.
 This applies after field interpolation; it does not replace nonfinite voxels
 with zeros before filtering. Field ROI, instance transforms and volume
-visibility apply as usual. Only non-overlapping volumes are supported.
+visibility apply as usual. Native and MDL volumes can overlap.
 
 Quality samples real collisions and uses the same Henyey–Greenstein phase
 function for direct lighting and continuation. Set the scalar float
 `anisotropy` to favor forward (positive) or backward (negative) scattering.
 Zero (default) is isotropic. Values in [-1,1] are limited to ±0.98 to keep
 the lobe finite; nonfinite or out-of-range inputs fall back to isotropic.
-Interactive previews single scattering: per visible interval it selects one
-position guided by the camera march and one light (including ambient, hidden
+Interactive previews single scattering: for an isolated visible interval it
+selects one position guided by the camera march and one light (including ambient, hidden
 HDRIs or a registered MDL volume emitter). The connection includes surface
 visibility and volume attenuation up to the sampled light position. Camera
 attenuation uses the same jittered bins as the opacity march. Reduce discretization error in varying density with
@@ -99,8 +99,7 @@ produces radiance when the medium is lit.
   to zero; the volume is invalid until recommitted with a supported majorant.
 
 Both domain types use the same instance transforms and segment traversal.
-Separated MDL/TF1D domains and multiple instances need no special admission
-policy. Overlapping-medium composition is not newly supported. `visible=false`
+MDL, principled and TF1D domains can overlap and can be instanced. `visible=false`
 removes a volume from all traversal. Quality and interactive/default are the
 intended propagation modes; no MDL-specific World or Renderer gate is added.
 
@@ -168,20 +167,22 @@ A Material may provide both roles without coupling their strides or resource tab
 
 Three material-specific SBT roles each own the complete segment loop:
 
-- `SampleDistance`: quality free-flight sampling, returning RGB albedo and scalar
-  extinction and phase bias at an accepted collision, plus separate segment radiance. On a
-  clipped segment let `D` be the world distance from entry to the first real
-  collision or exit. One uniform point along that flight contributes `D*j`;
-  survival already accounts for transmittance. The renderer adds this term
-  times incoming throughput before handling a collision, next interval or
-  surface, except on paths owned by direct volume sampling (below).
+- `SampleDistance`: Quality free-flight sampling for each candidate occurrence.
+  It returns collision albedo and phase bias, keeping the unrounded MDL flight
+  endpoint for source integration. The nearest accepted surface, proxy or
+  collision clips the surviving segment. For each MDL occurrence with `D`
+  world units of support on that prefix, one uniform point contributes `D*j`.
+  Survival already accounts for transmittance. Quality adds this term times
+  incoming throughput unless direct volume sampling owns that contribution.
 - `RatioTrackTransmittance`: quality shadow tracking.
 - `RayMarchVolume`: interactive/default extinction and single-scattering preview, plus
   opacity-only marching for their shadow rays.
 
-A fourth MDL-only role, `PointEmission`, evaluates the same medium state,
-field, coefficient validation and source at a proposed position. It does not
-intersect the world or initialize a surface shader.
+`PointEmission` evaluates the medium source at a proposed position. Quality
+uses it to score each occurrence on the prefix that survived the mixed
+surface/volume collision query; direct-light proposals also use it. It does
+not intersect the world or initialize a surface shader. `AppearanceSample`
+evaluates the coefficients at the preview's shared overlap-march position.
 
 Native volumes and MDL instantiate the same marching/tracking templates with their
 existing typed field samplers. TF1D keeps its macrocell opacity bounds; MDL uses
@@ -203,6 +204,9 @@ For MDL, Interactive/default march clipped world-length steps `h`, adding
 transformed ray direction determine the spacing. Source radiance itself gives no alpha coverage, first-hit depth, ID
 or normal; only extinction can do that. The field gradient supplies first-hit
 normals. Opacity-weighted scattering albedo remains a separate albedo AOV.
+Overlapping media are evaluated together at the finest active step. Their
+extinctions add; visible appearance and independent emission remain separate
+sources weighted by the same transmission.
 
 Interactive carries a separate transmittance on camera paths in volume scenes,
 reflections of volume emitters, and bounded connections to those emitters.
@@ -217,9 +221,10 @@ the finite extinction ceiling used for stochastic tracking. Interactive and Qual
 positive volume transmission on medium-to-light connections. Shadows from
 surfaces to ordinary lights retain their coverage and early-outs.
 
-For direct single scattering, the callable proposes one point per clipped
-physical-medium interval of length `L`, independent of the number of march
-steps. A streaming reservoir picks a jittered bin with mass
+For direct single scattering in isolated media, the callable proposes one
+point per clipped interval of length `L`, independent of the number of march
+steps. The mixed parts of each camera segment share one proposal drawn from
+the marched scattering contributions, including their combined attenuation. A streaming reservoir picks a jittered bin with mass
 `T_before * (1 - exp(-sigma_bin * bin_length))`. Within that bin, the
 guided proposal samples a truncated exponential. It mixes this proposal
 with 1/8 uniform sampling on the **whole** interval (uniform only if there

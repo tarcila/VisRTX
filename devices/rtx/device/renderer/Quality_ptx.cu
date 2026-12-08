@@ -517,10 +517,12 @@ VISRTX_GLOBAL void __closesthit__qualityVolume()
 {
   auto &event = ray::rayData<QualityQuery>().result;
   const auto &fd = *ray::screenSample().frameData;
+  const auto &volume = ray::volumeData(fd);
+  const bool mdl = volume.type == VolumeType::MDL;
   event.volume = {{__uint_as_float(optixGetAttribute_0()),
                       __uint_as_float(optixGetAttribute_1()),
                       __uint_as_float(optixGetAttribute_2())},
-      __uint_as_float(optixGetAttribute_3()),
+      mdl ? 0.f : __uint_as_float(optixGetAttribute_3()),
       {__uint_as_float(optixGetAttribute_4()),
           __uint_as_float(optixGetAttribute_5()),
           __uint_as_float(optixGetAttribute_6())},
@@ -528,8 +530,9 @@ VISRTX_GLOBAL void __closesthit__qualityVolume()
       ray::volumeData(fd).id,
       getVolumeInstanceData(fd, ray::instID()).id,
       ray::volumeOccurrenceKey(fd),
-      volumeEvent(ray::volumeData(fd)),
-      __uint_as_float(optixGetAttribute_7())};
+      volumeEvent(volume),
+      __uint_as_float(optixGetAttribute_7()),
+      mdl ? __uint_as_float(optixGetAttribute_3()) : 0.f};
   event.kind = QualityEventKind::Volume;
 }
 
@@ -665,11 +668,11 @@ VISRTX_GLOBAL void __raygen__()
       const auto event = traceQualityEvent(
           ss, ray, mask, qualitySegmentKey(sampleIdx, segment++));
       const auto &surfaceHit = event.surface;
-      Ray prefix = ray;
+      double prefixEnd = ray.t.upper;
       if (event.kind == QualityEventKind::Volume)
-        prefix.t.upper = event.volume.depth;
+        prefixEnd = double(event.volume.depth) + event.volume.depthCorrection;
       else if (surfaceHit.foundHit)
-        prefix.t.upper = surfaceHit.t;
+        prefixEnd = surfaceHit.t;
 
       const bool canOwnVolume = frameData.world.numVolumeEmitters
           && bounceDepth + 1 < qualityParams.maxRayDepth;
@@ -679,7 +682,7 @@ VISRTX_GLOBAL void __raygen__()
       };
 
       sample.color += applyFogVisibility(
-          sampleContribution * scoreVolumeEmission(ss, prefix,
+          sampleContribution * scoreVolumeEmission(ss, ray, prefixEnd,
               ownsVolumeEmission ? &volumeReceiver : nullptr),
           appearanceWeight);
 
@@ -748,7 +751,7 @@ VISRTX_GLOBAL void __raygen__()
         }
 
         if (canOwnVolume) {
-          const vec3 direct = sampleVolumeLighting(
+          const vec3 direct = sampleVolumeLighting<true>(
               ss,
               scatterPos,
               scatterPos,
@@ -914,7 +917,7 @@ VISRTX_GLOBAL void __raygen__()
         // Matte's NEE is direct lighting even at terminal depth. No matte
         // continuation can supply a containing box or claim traversal emission.
         if (coverContinuation || receiver == VolumeLightReceiver::EvalOnly) {
-          const vec3 direct = sampleVolumeLighting(
+          const vec3 direct = sampleVolumeLighting<true>(
               ss,
               surfaceHit.hitpoint,
               surfaceHit.hitpoint + surfaceHit.Ng * surfaceHit.epsilon,

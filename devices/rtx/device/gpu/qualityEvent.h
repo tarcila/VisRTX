@@ -26,6 +26,7 @@ struct QualityVolumeEvent
   VolumeOccurrenceKey occurrence;
   VolumeEvent event;
   float anisotropy;
+  float depthCorrection;
 };
 
 struct QualityEvent

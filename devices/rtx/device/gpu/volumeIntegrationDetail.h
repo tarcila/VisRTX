@@ -200,8 +200,11 @@ VISRTX_DEVICE vec4 appearanceSample(const State &state,
     return vec4(p.scattering, isfinite(value) ? fmaxf(0.f, value) * p.density : 0.f);
   }
   const vec4 rgba = classifySample(*hit.volume, value);
-  return vec4(vec3(rgba),
-      opacityToExtinction(rgba.w, hit.volume->data.tf1d.oneOverUnitDistance));
+  const float sigma =
+      opacityToExtinction(rgba.w, hit.volume->data.tf1d.oneOverUnitDistance);
+  // The overlap preview may need alpha-one TF to be exactly opaque even
+  // though the finite extinction ceiling is useful for tracking.
+  return vec4(vec3(rgba), rgba.w == 1.f ? -sigma : sigma);
 }
 
 // ---------------------------------------------------------------------------

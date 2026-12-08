@@ -266,8 +266,7 @@ VISRTX_CALLABLE float __direct_callable__volumeSampleDistance(ScreenSample *ss,
     float *extinction,
     bool *didScatter,
     vec3 *normal,
-    MdlVolumeSegmentSample *segment,
-    bool scoreEmission)
+    MdlVolumeSegmentSample *segment)
 {
   *segment = {};
   *albedo = vec3(0.f);
@@ -309,21 +308,9 @@ VISRTX_CALLABLE float __direct_callable__volumeSampleDistance(ScreenSample *ss,
                 &state.state, &state.resData, state.argBlock);
           });
 #endif
-    const Ray &ray = hit->localRay;
-    // Ray parameters are world distances even though the position for field
-    // lookup is local. Survival up to this point already accounts for T.
-    if (scoreEmission && length > 0.f) {
-      const vec3 entry = ray.org + ray.dir * ray.t.lower;
-      const vec3 p = entry + ray.dir * (length * pcg_uniform(&ss->rs));
-      MdlMedium::Sample sample;
-      vec3 j;
-      if (medium.classify(p, sampleValue(state, field, p), sample, nullptr, &j))
-        segment->emission = length * j;
-      else {
-        *didScatter = false;
-        distance = ray.t.upper;
-      }
-    }
+    if (*didScatter)
+      segment->depthCorrection =
+          float(double(hit->localRay.t.lower) + length - distance);
   });
   return distance;
 }

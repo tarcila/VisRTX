@@ -91,8 +91,7 @@ VISRTX_DEVICE float sampleDistanceVolume(ScreenSample &ss,
     float &extinction,
     bool &didScatter,
     MdlVolumeSegmentSample &segment,
-    vec3 *normal = nullptr,
-    bool scoreEmission = true)
+    vec3 *normal = nullptr)
 {
   const auto callable =
       volumeCallableIndex(ss, hit, VolumeShaderEntryPoints::SampleDistance);
@@ -104,8 +103,7 @@ VISRTX_DEVICE float sampleDistanceVolume(ScreenSample &ss,
         &extinction,
         &didScatter,
         normal,
-        &segment,
-        scoreEmission);
+        &segment);
   return optixDirectCall<float>(
       callable, &ss, &hit, &albedo, &extinction, &didScatter, normal);
 }
@@ -226,30 +224,34 @@ VISRTX_DEVICE float rayMarchAllVolumes(ScreenSample &ss,
 // query. Survival already accounts for extinction; do not weight by T again.
 VISRTX_DEVICE vec3 scoreVolumeEmission(ScreenSample &ss,
     Ray ray,
+    double endpoint,
     const vec3 *coveredReceiver)
 {
   const auto &world = ss.frameData->world;
   vec3 emission(0.f);
   if (!world.numVolumeEmitters && !world.hasUnregisteredVolumeEmitter)
     return emission;
-  auto visit = [&](bool, float lo, float hi, const ActiveVolumes &active) {
-    active.forEach([&](const VolumeInterval &v) {
-      const auto &hit = v.hit;
-      if (hit.volume->type != VolumeType::MDL
-          || (coveredReceiver && registeredVolumeEmitter(world, hit)
-              && outsideVolumeEmitter(hit, *coveredReceiver)))
-        return;
-      const float length = hi - lo;
-      const auto &r = hit.localRay;
-      const vec3 p = r.org + r.dir * lo
+  // Trace to a representable upper bound; score only the actual prefix.
+  // A short accepted flight can round all the way back to its support entry.
+  ray.t.upper = float(endpoint);
+  if (double(ray.t.upper) < endpoint)
+    ray.t.upper = nextafterf(ray.t.upper, INFINITY);
+  forEachOccurrenceInterval(ss, ray, [&](const VolumeHit &hit) {
+    if (hit.volume->type != VolumeType::MDL
+        || (coveredReceiver && registeredVolumeEmitter(world, hit)
+            && outsideVolumeEmitter(hit, *coveredReceiver)))
+      return true;
+    const auto &r = hit.localRay;
+    const float length = float(fmin(endpoint, double(r.t.upper)) - r.t.lower);
+    if (length > 0.f) {
+      const vec3 p = r.org + r.dir * r.t.lower
           + r.dir * (length * pcg_uniform(&ss.rs));
       emission += length * optixDirectCall<vec3>(
           volumeCallableIndex(ss, hit, VolumeShaderEntryPoints::PointEmission),
           &ss, &hit, &p);
-    });
+    }
     return true;
-  };
-  forEachActiveSegment(ss, ray, visit);
+  });
   return emission;
 }
 } // namespace visrtx

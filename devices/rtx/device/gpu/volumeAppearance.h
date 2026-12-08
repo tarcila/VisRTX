@@ -13,6 +13,7 @@ struct AppearanceIntegral
   vec3 physicalAlbedo{0.f};
   vec3 radiance{0.f};
   float opacity{};
+  float physicalOpacity{};
   float transmission{1.f};
   float depth{std::numeric_limits<float>::max()};
   uint32_t objID{~0u}, instID{~0u};
@@ -87,13 +88,16 @@ VISRTX_DEVICE void marchMixedSegment(ScreenSample &ss,
 
   const double length = double(active.hi) - active.lo;
   const double first = h - fmod(double(active.lo) - rayStart, double(h));
+  const double entryT = out.transmission;
+  double tau = 0.;
   double start = 0.;
   for (double cell = 0.; start < length; ++cell) {
     const double end = fmin(length, first + cell * h);
     const float ds = float(end - start);
     const float t = fminf(float(active.lo + (start + phase * (end - start))),
         nextafterf(active.hi, active.lo));
-    double sum = 0.;
+    double sum = 0., physicalSigma = 0., opaqueSigma = 0.;
+    glm::dvec3 opaqueColor(0.);
     float strongest = 0.f;
     glm::dvec3 weightedColor(0.), weightedAlbedo(0.), source(0.);
     const bool seekingDepth = out.depth == std::numeric_limits<float>::max();
@@ -114,34 +118,51 @@ VISRTX_DEVICE void marchMixedSegment(ScreenSample &ss,
       const vec4 sample = evaluateAppearance(ss, hit, t, nullptr,
           deposit ? &j : nullptr, guide && physical ? &bias : nullptr);
       source += glm::dvec3(j);
-      const float sigma = sample.w;
+      const float sigma = fabsf(sample.w);
       if (!(sigma > 0.f))
         return;
       const auto weighted = double(sigma) * glm::dvec3(vec3(sample));
       sum += sigma;
+      const bool exactOpaque = hdrVolume && !physical && sample.w < 0.f;
+      if (exactOpaque) {
+        opaqueSigma += sigma;
+        opaqueColor += weighted;
+      }
       if (physical) {
+        physicalSigma += sigma;
         weightedAlbedo += weighted;
         if (guide)
           atPoint.observe(ss.rs, t, bias, vec3(weighted));
       } else if (!emissionOnly)
         weightedColor += weighted;
-      if (seekingDepth && sigma > strongest) {
-        strongest = sigma;
+      const float priority = exactOpaque ? INFINITY : sigma;
+      if (seekingDepth && priority > strongest) {
+        strongest = priority;
         winner = hit;
       }
     });
 
-    const double T = out.transmission;
-    const double alpha = -expm1(-sum * ds);
-    const double integral = T * (sum > 0. ? alpha / sum : ds);
-    out.color += vec3(integral * weightedColor);
-    out.physicalAlbedo += vec3(integral * weightedAlbedo);
-    out.radiance += vec3(integral * source);
-    if (guide && atPoint.mass > 0.)
-      guide->observe(ss.rs, t, atPoint.sample.anisotropy,
-          vec3((atPoint.mass * integral) * glm::dvec3(atPoint.sample.weight)));
-    out.transmission *= float(exp(-sum * ds));
-    out.opacity += float(T * alpha);
+    const double T = entryT * exp(-tau);
+    if (opaqueSigma > 0.) {
+      if (!emissionOnly)
+        out.color += vec3((T / opaqueSigma) * opaqueColor);
+      out.opacity = 1.f;
+      out.transmission = 0.f;
+    } else {
+      const double opticalDepth = sum * ds;
+      const double alpha = -expm1(-opticalDepth);
+      const double integral = T * (sum > 0. ? alpha / sum : ds);
+      out.color += vec3(integral * weightedColor);
+      out.physicalAlbedo += vec3(integral * weightedAlbedo);
+      out.radiance += vec3(integral * source);
+      out.physicalOpacity += float(integral * physicalSigma);
+      if (guide && atPoint.mass > 0.)
+        guide->observe(ss.rs, t, atPoint.sample.anisotropy,
+            vec3((atPoint.mass * integral) * glm::dvec3(atPoint.sample.weight)));
+      tau += opticalDepth;
+      out.transmission = float(entryT * exp(-tau));
+      out.opacity += float(T * alpha);
+    }
     if (seekingDepth && strongest > 0.f && out.opacity > .01f) {
       out.depth = t;
       out.objID = winner.volume->id;
@@ -207,6 +228,8 @@ VISRTX_DEVICE AppearanceIntegral marchAppearance(ScreenSample &ss,
         if (physical && lighting)
           march.scatter = &sample;
         const float t = rayMarchVolume(ss, hit, march);
+        if (physical)
+          out.physicalOpacity += march.opacity - out.opacity;
         out.opacity = march.opacity;
         if (!hdrVolume)
           out.transmission = 1.f - out.opacity;

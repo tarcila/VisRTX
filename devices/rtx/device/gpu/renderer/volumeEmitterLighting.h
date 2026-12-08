@@ -3,6 +3,7 @@
 #pragma once
 #include "gpu/evalShading.h"
 #include "gpu/renderer/common.h"
+#include "gpu/qualityEvent.h"
 #include "gpu/volumeIntegration.h"
 #include "gpu/volumeLightMeasure.h"
 
@@ -42,18 +43,25 @@ VISRTX_DEVICE double uncoveredVolumeRayFraction(
 // Expected straight-through coverage, not BSDF transmission. A proxy is a
 // terminal hit for a quality continuation as well. Walk closest hits in
 // order so the remaining transparency-depth budget has its usual meaning.
+template <bool QualityTrace>
 VISRTX_DEVICE double volumeConnectionCoverage(
     ScreenSample &ss, Ray ray, int layers)
 {
   double v = 1.;
   while (ray.t.lower < ray.t.upper) {
     SurfaceHit hit{};
-    intersectSurface(ss,
-        ray,
-        RayType::PRIMARY,
-        &hit,
-        primaryRayOptiXFlags(ss.frameData->renderer),
-        secondaryWithAllLightsMask());
+    if constexpr (QualityTrace) {
+      // Quality's primary SBT row expects a QualityQuery, even with only
+      // surfaces and proxies enabled. No volume candidate uses the key here.
+      hit = traceQualityEvent(ss, ray, secondaryWithAllLightsMask(), 0).surface;
+    } else {
+      intersectSurface(ss,
+          ray,
+          RayType::PRIMARY,
+          &hit,
+          primaryRayOptiXFlags(ss.frameData->renderer),
+          secondaryWithAllLightsMask());
+    }
     if (!hit.foundHit)
       break;
     if (layers-- <= 0)
@@ -69,8 +77,8 @@ VISRTX_DEVICE double volumeConnectionCoverage(
 // receiverFactor is f*cos or albedo*phase (in preview the caller supplies
 // L*T*sigma_s instead of a collision albedo). mediumVisibility is the
 // renderer's tracking/marching policy. Neither callback runs in a callable.
-template <class Receiver, class Medium>
-VISRTX_DEVICE vec3 sampleVolumeLighting(ScreenSample &ss,
+template <bool QualityTrace = false, class Receiver, class Medium>
+__device__ VISRTX_FORCE_INLINE vec3 sampleVolumeLighting(ScreenSample &ss,
     const vec3 &x,
     const vec3 &surfaceOrigin,
     bool excludeContaining,
@@ -114,7 +122,7 @@ VISRTX_DEVICE vec3 sampleVolumeLighting(ScreenSample &ss,
         ? connection
         : volumeConnectionGeometry(surfaceOrigin, y);
     if (surface.distance > 0.)
-      visibility = volumeConnectionCoverage(ss,
+      visibility = volumeConnectionCoverage<QualityTrace>(ss,
           {surfaceOrigin, surface.direction, {0.f, float(surface.distance)}},
           layers);
     if (visibility == 0.)

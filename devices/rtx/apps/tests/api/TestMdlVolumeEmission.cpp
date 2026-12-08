@@ -72,6 +72,70 @@ void homogeneous(Scene &s, float length, float tol)
   }
 }
 
+void clippedOverlap(Scene &s, float tol, bool exactOpaque)
+{
+  // Expect the black native medium to attenuate the MDL source throughout
+  // the overlap. A black opaque endpoint clips both media at z = 2.75.
+  s.coefficients({}, {});
+  anari::setParameter(s.d, s.mdl, "extinctionMajorant", 0.f);
+  anari::commitParameters(s.d, s.mdl);
+  anari::setParameter(s.d, s.tf, "color", V3{});
+  anari::commitParameters(s.d, s.tf);
+  auto quad = anari::newObject<anari::Geometry>(s.d, "quad");
+  auto material = anari::newObject<anari::Material>(s.d, "matte");
+  auto surface = anari::newObject<anari::Surface>(s.d);
+  const V3 vertices[] = {
+      {-2, -2, 2.75f}, {-2, 2, 2.75f}, {2, 2, 2.75f}, {2, -2, 2.75f}};
+  anari::setParameterArray1D(s.d, quad, "vertex.position", vertices, 4);
+  anari::commitParameters(s.d, quad);
+  anari::setParameter(s.d, material, "color", V3{});
+  anari::commitParameters(s.d, material);
+  anari::setParameter(s.d, surface, "geometry", quad);
+  anari::setParameter(s.d, surface, "material", material);
+  anari::commitParameters(s.d, surface);
+  anari::setParameterArray1D(s.d, s.world, "surface", &surface, 1);
+  const float integral = -std::expm1(-.75f);
+  for (auto volumes : {std::array{s.mdl, s.tf}, std::array{s.tf, s.mdl}}) {
+    anari::setParameterArray1D(s.d, s.world, "volume", volumes.data(), 2);
+    anari::commitParameters(s.d, s.world);
+    check("clipped emission through overlapping native extinction",
+        s.renderImage(),
+        {J[0] * integral, J[1] * integral, J[2] * integral, 1.f},
+        tol);
+  }
+  if (exactOpaque) {
+    anari::setParameter(s.d, s.tf, "opacity", 1.f);
+    anari::commitParameters(s.d, s.tf);
+    check("opaque TF suppresses coincident emission in preview",
+        s.renderImage(), {0.f, 0.f, 0.f, 1.f}, .001f);
+  }
+  anari::unsetParameter(s.d, s.world, "surface");
+  anari::commitParameters(s.d, s.world);
+  if (exactOpaque) {
+    // A dilute TF still contributes coverage and attenuates coincident
+    // emission, even below the preview's first-hit metadata threshold.
+    constexpr float diluteAlpha = .005f;
+    const float sigma = -std::log1p(-diluteAlpha);
+    const float alpha = -std::expm1(-sigma * .75f);
+    const float D = alpha / sigma;
+    anari::setParameter(s.d, s.tf, "opacity", diluteAlpha);
+    anari::commitParameters(s.d, s.tf);
+    anari::setParameter(s.d, s.camera, "far", 2.75f);
+    anari::commitParameters(s.d, s.camera);
+    anari::setParameter(s.d, s.renderer, "background", V4{});
+    anari::commitParameters(s.d, s.renderer);
+    check("subthreshold TF attenuates HDR and contributes coverage",
+        s.renderImage(), {J[0] * D, J[1] * D, J[2] * D, alpha}, .00025f);
+    anari::setParameter(s.d, s.camera, "far", 12.f);
+    anari::commitParameters(s.d, s.camera);
+    anari::setParameter(s.d, s.renderer, "background", BACKGROUND);
+    anari::commitParameters(s.d, s.renderer);
+  }
+  anari::release(s.d, surface);
+  anari::release(s.d, material);
+  anari::release(s.d, quad);
+}
+
 void indirect(Scene &s)
 {
   // This emitter lies behind the camera, reached only by the mirror ray.
@@ -146,6 +210,7 @@ export material main(uniform color absorption=color(0), uniform color scattering
   homogeneous(s, 1, tol); // field-backed
   extent(s, 2, 2);
   homogeneous(s, 2, tol);
+  clippedOverlap(s, tol, !quality);
   s.coefficients({}, {});
   anari::setParameter(s.d, s.mdl, "extinctionMajorant", 0.f);
   anari::commitParameters(s.d, s.mdl);

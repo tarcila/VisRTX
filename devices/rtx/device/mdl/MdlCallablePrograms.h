@@ -67,7 +67,8 @@ inline void appendMdlVolumeCallables(std::vector<OptixProgramGroupDesc> &groups,
       "__direct_callable__volumeSampleDistance",
       "__direct_callable__volumeRatioTrackTransmittance",
       "__direct_callable__volumeRayMarch",
-      "__direct_callable__volumePointEmission"};
+      "__direct_callable__volumePointEmission",
+      "__direct_callable__volumeAppearanceSample"};
   static_assert(
       std::size(names) == std::size_t(VolumeShaderEntryPoints::Count));
   detail::appendMdlCallables(groups, records, module, names);

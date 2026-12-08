@@ -794,8 +794,9 @@ void runMarchFixture(OptixDeviceContext ctx,
       v.id = 100 - m.key;
       v.bounds = {{0, 0, m.supportLo}, {1, 1, m.supportHi}};
       v.stepSize = m.step;
+      v.type = VolumeType::TF1D;
       auto &tf = v.data.tf1d;
-      tf.field = m.field;
+      v.field = m.field;
       if (m.field == 4) {
         tf.tfTex = lut.object;
         tf.valueRange = {0, 1};
@@ -1094,6 +1095,8 @@ void run(ProbeMode mode)
   // Lower bound zero exercises the residual free-flight and acceptance draws.
   const float2 bounds{0.f, .75f};
   VolumeGPUData vol{};
+  vol.type = VolumeType::TF1D;
+  vol.field = 0;
   vol.bounds = {vec3(0), vec3(1)};
   vol.data.tf1d.opacityBounds =
       reinterpret_cast<float2 *>(storage.upload(&bounds));

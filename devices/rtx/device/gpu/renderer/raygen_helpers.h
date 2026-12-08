@@ -170,10 +170,11 @@ VISRTX_DEVICE void renderPixel(
         primID = volume.objID;
       }
 
-      if (volumeHit || volume.color == vec3(0.f) || trackVolumeT) {
-        accumulateValue(outputOpacity, volume.opacity, outputOpacity);
-        remainingT *= volume.transmission;
-      }
+      const bool useAllCoverage = trackVolumeT || volumeHit;
+      const float volumeCoverage =
+          useAllCoverage ? volume.opacity : volume.physicalOpacity;
+      accumulateValue(outputOpacity, volumeCoverage, outputOpacity);
+      remainingT *= useAllCoverage ? volume.transmission : 1.f - volumeCoverage;
 
       // An analytic area-light proxy: an opaque emitter with no Material, so
       // it must never reach materialInitShading. Deposit its radiance, cover

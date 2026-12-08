@@ -1386,8 +1386,7 @@ VISRTX_GLOBAL void __intersection__qualityVolume()
       extinction,
       scattered,
       segment,
-      uint32_t(key) == 0 ? &normal : nullptr,
-      false);
+      uint32_t(key) == 0 ? &normal : nullptr);
   const float anisotropy = volume.type == VolumeType::PRINCIPLED
       ? volume.data.principled.anisotropy
       : segment.directionalBias;
@@ -1397,7 +1396,9 @@ VISRTX_GLOBAL void __intersection__qualityVolume()
         __float_as_uint(albedo.x),
         __float_as_uint(albedo.y),
         __float_as_uint(albedo.z),
-        __float_as_uint(extinction),
+        __float_as_uint(volume.type == VolumeType::MDL
+                ? segment.depthCorrection
+                : extinction),
         __float_as_uint(normal.x),
         __float_as_uint(normal.y),
         __float_as_uint(normal.z),
