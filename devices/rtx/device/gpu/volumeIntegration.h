@@ -87,15 +87,22 @@ VISRTX_DEVICE float sampleDistanceVolume(ScreenSample &ss,
     const VolumeHit &hit,
     vec3 &albedo,
     bool &didScatter,
+    vec3 &segmentEmission,
     vec3 *normal = nullptr)
 {
+  const auto callable =
+      volumeCallableIndex(ss, hit, VolumeShaderEntryPoints::SampleDistance);
+  if (hit.volume->type == VolumeType::MDL)
+    return optixDirectCall<float>(callable,
+        &ss,
+        &hit,
+        &albedo,
+        &didScatter,
+        normal,
+        &segmentEmission);
+  segmentEmission = vec3(0.f);
   return optixDirectCall<float>(
-      volumeCallableIndex(ss, hit, VolumeShaderEntryPoints::SampleDistance),
-      &ss,
-      &hit,
-      &albedo,
-      &didScatter,
-      normal);
+      callable, &ss, &hit, &albedo, &didScatter, normal);
 }
 
 VISRTX_DEVICE void ratioTrackTransmittanceVolume(
@@ -168,6 +175,7 @@ VISRTX_DEVICE float rayMarchAllVolumes(ScreenSample &ss,
     const bool physical = volumeEvent(*hit.volume) == VolumeEvent::Scatter;
     VolumeMarch march{opacity, invSamplingRate};
     march.albedo = physical ? &colors.scatteringAlbedo : &colors.appearance;
+    march.emission = hit.volume->type == VolumeType::MDL ? &colors.radiance : nullptr;
     march.normal = normal ? &thisNormal : nullptr;
     march.transmittance = transmittance;
     VolumeScatterSample sample;
@@ -214,6 +222,7 @@ struct VolumeDistanceSample
   VolumeEvent event{VolumeEvent::None};
   float anisotropy{0.f};
   vec3 albedo{0.f}; // Appearance color or scattering albedo at the event.
+  vec3 emission{0.f};
   float depth;
   vec3 normal{0.f};
   uint32_t objID{~0u};
@@ -234,12 +243,15 @@ VISRTX_DEVICE VolumeDistanceSample sampleDistanceAllVolumes(
     if (!hit.foundHit)
       break;
     hit.localRay.t.upper = glm::min(ray.t.upper, hit.localRay.t.upper);
+    vec3 segmentEmission;
     bool didScatter = false;
     const float depth = sampleDistanceVolume(ss,
         hit,
         sample.albedo,
         didScatter,
+        segmentEmission,
         needNormal ? &sample.normal : nullptr);
+    sample.emission += segmentEmission;
     if (didScatter) {
       sample.depth = depth;
       sample.event = volumeEvent(*hit.volume);
