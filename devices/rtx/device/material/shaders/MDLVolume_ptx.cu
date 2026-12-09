@@ -79,7 +79,8 @@ struct MdlMedium
   const VolumeHit &hit;
   VISRTX_DEVICE GridTraversal segments(const Ray &ray) const
   {
-    return GridTraversal(ray, ivec3(1), hit.volume->bounds);
+    return GridTraversal(
+        ray, ivec3(1), hit.volume->bounds, /*alreadyClipped=*/true);
   }
   VISRTX_DEVICE vec2 extinctionBounds(size_t) const
   {
@@ -106,7 +107,11 @@ struct MdlMedium
   }
   VISRTX_DEVICE float stepOpacity(const Sample &sample, float dt) const
   {
-    return -expm1f(-sample.extinction * dt);
+    return -expm1f(-marchOpticalDepth(sample, dt));
+  }
+  VISRTX_DEVICE float marchOpticalDepth(const Sample &sample, float dt) const
+  {
+    return sample.extinction * dt;
   }
 };
 
@@ -197,24 +202,21 @@ VISRTX_DEVICE void withFieldSampler(
 VISRTX_CALLABLE float __direct_callable__volumeSampleDistance(ScreenSample *ss,
     const VolumeHit *hit,
     vec3 *albedo,
-    float *extinction,
     bool *didScatter,
     vec3 *normal)
 {
   *albedo = vec3(0.f);
-  *extinction = 0.f;
   *didScatter = false;
   if (normal)
     *normal = vec3(0.f);
   float distance = hit->localRay.t.upper;
   MdlMedium medium{*ss, *hit};
   withFieldSampler(*ss->frameData, *hit, [&](auto &state, const auto &field) {
-    distance = detail::woodcockSampleDistance(*ss,
+    distance = detail::woodcockSampleDistance</*SkipMissingFieldSamples=*/false>(*ss,
         *hit,
         state,
         field,
         *albedo,
-        *extinction,
         *didScatter,
         normal,
         medium);
@@ -226,7 +228,7 @@ VISRTX_CALLABLE void __direct_callable__volumeRatioTrackTransmittance(
 {
   MdlMedium medium{*ss, *hit};
   withFieldSampler(*ss->frameData, *hit, [&](auto &state, const auto &field) {
-    detail::woodcockRatioTrackTransmittance(
+    detail::woodcockRatioTrackTransmittance</*SkipMissingFieldSamples=*/false>(
         *ss, *hit, state, field, *attenuation, medium);
   });
 }
@@ -237,9 +239,13 @@ VISRTX_CALLABLE float __direct_callable__volumeRayMarch(ScreenSample *ss,
   float depth = FLT_MAX;
   if (march->normal)
     *march->normal = vec3(0.f);
+  // Under the caller's vacuum guarantee, even the preview connection
+  // point needs neither an MDL evaluation nor a field lookup.
+  if (hit->volume->data.mdl.extinctionMajorant == 0.f)
+    return depth;
   MdlMedium medium{*ss, *hit};
   withFieldSampler(*ss->frameData, *hit, [&](auto &state, const auto &field) {
-    depth = detail::latticeRayMarchVolume(
+    depth = detail::latticeRayMarchVolume</*SkipMissingFieldSamples=*/false>(
         *ss, *hit, state, field, *march, medium);
   });
   return depth;

@@ -218,6 +218,7 @@ set(SOURCES
   volume/TransferFunction1D.cpp
   volume/UnknownVolume.cpp
   volume/Volume.cpp
+  $<$<BOOL:${VISRTX_ENABLE_MDL_SUPPORT}>:volume/MDLVolume.cpp>
 
   world/Group.cpp
   world/Instance.cpp

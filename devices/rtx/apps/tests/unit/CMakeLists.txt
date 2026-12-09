@@ -1,6 +1,13 @@
 # Copyright (c) 2019-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 
+add_executable(rtx_test_MdlCallableLayout test_MdlCallableLayout.cpp)
+target_include_directories(rtx_test_MdlCallableLayout PRIVATE
+  ${CMAKE_CURRENT_LIST_DIR}/../../../device
+  ${OptiX_ROOT_DIR}/include)
+target_compile_features(rtx_test_MdlCallableLayout PRIVATE cxx_std_17)
+add_test(NAME rtx::MdlCallableLayout COMMAND rtx_test_MdlCallableLayout)
+
 add_executable(rtx_test_VolumeIntegration test_VolumeIntegration.cu)
 target_include_directories(rtx_test_VolumeIntegration PRIVATE
   ${CMAKE_CURRENT_LIST_DIR}/../../../device
