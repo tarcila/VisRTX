@@ -63,6 +63,7 @@ struct Group : public Object
   bool containsCurveGeometry() const;
   bool containsUserGeometry() const;
   bool containsVolumes() const;
+  const std::vector<Volume *> &volumes() const;
   bool containsLights() const;
 
   Span<DeviceObjectIndex> surfaceTriangleGPUIndices() const;

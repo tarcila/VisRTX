@@ -493,6 +493,7 @@ VISRTX_DEVICE void populateVolumeHit(VolumeHit &hit)
 
   hit.foundHit = true;
   hit.volume = &ray::volumeData(fd);
+  hit.domainIndex = ray::objID();
   hit.instance = &ivd;
 
   const auto ro = optixGetWorldRayOrigin();
