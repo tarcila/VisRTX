@@ -386,7 +386,8 @@ VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
     vec3 &albedo,
     bool &didScatter,
     vec3 *normal,
-    Medium &medium)
+    Medium &medium,
+    float *flightLength = nullptr)
 {
   albedo = vec3(0.f);
   didScatter = false;
@@ -394,6 +395,16 @@ VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
     *normal = vec3(0.f);
 
   float scatterT = hit.localRay.t.upper;
+  // Source scoring needs the local flight length, not a difference of two
+  // rounded absolute depths. A miss spans the interval; invalid input scores
+  // no source. TF callables don't request this output.
+  if (flightLength)
+    *flightLength = fmaxf(0.f, scatterT - hit.localRay.t.lower);
+  auto stopSegment = [&] {
+    if (flightLength)
+      *flightLength = 0.f;
+    return scatterT;
+  };
   vec3 scatterPos(0.f);
   const Ray objRay = hit.localRay;
   if (!(objRay.t.lower < objRay.t.upper))
@@ -428,7 +439,7 @@ VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
       while (true) {
         const auto step = walk.advance(residualCutoff, invSigmaResidual, ss.rs);
         if (step == ResidualFlight::Invalid)
-          return scatterT;
+          return stopSegment();
         if (step == ResidualFlight::Exit)
           break;
 
@@ -440,7 +451,7 @@ VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
 
         typename Medium::Sample co;
         if (!medium.classify(p, s, co))
-          return scatterT;
+          return stopSegment();
         const float σ_t_p = co.extinction;
         // σ_t_p ≥ σ_min by construction; residual at p is σ_t_p - σ_min.
         const float σ_r_p = fmaxf(0.f, σ_t_p - σ_min);
@@ -449,6 +460,8 @@ VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
           didScatter = true;
           scatterPos = p;
           scatterT = trav.tEntry + t;
+          if (flightLength)
+            *flightLength = (trav.tEntry - objRay.t.lower) + t;
           break;
         }
       }
@@ -463,11 +476,13 @@ VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
       if (!SkipMissingFieldSamples || !glm::isnan(s)) {
         typename Medium::Sample co;
         if (!medium.classify(p, s, co))
-          return scatterT;
+          return stopSegment();
         albedo = co.albedo;
         didScatter = true;
         scatterPos = p;
         scatterT = trav.tEntry + t_control;
+        if (flightLength)
+          *flightLength = (trav.tEntry - objRay.t.lower) + t_control;
       }
     }
 
@@ -633,7 +648,7 @@ struct ScatterPositionGuide
 // this is deterministic emission-absorption ray marching: the macrocell
 // `maxOpacity` is used only as an empty-cell flag, never as a majorant for
 // null-collision sampling.
-template <bool SkipMissingFieldSamples = true,
+template <bool HasEmission = false,
     typename State,
     typename Field,
     typename Medium>
@@ -678,7 +693,7 @@ VISRTX_DEVICE float latticeRayMarchVolume(ScreenSample &ss,
   float depth = std::numeric_limits<float>::max();
 
   constexpr float MIN_OPACITY_THRESHOLD = 1e-2f;
-  constexpr float MAX_OPACITY_THRESHOLD = .999f;
+  const float MAX_OPACITY_THRESHOLD = HasEmission ? 1.f : .999f;
 
   // Single stratified jitter at the segment start.
   const float jitter =
@@ -705,7 +720,7 @@ VISRTX_DEVICE float latticeRayMarchVolume(ScreenSample &ss,
     if (finished())
       break;
 
-    if (medium.emptyCell(trav.cellIndex)) {
+    if (!(HasEmission && march.emission) && medium.emptyCell(trav.cellIndex)) {
       trav.next();
       continue;
     }
@@ -723,9 +738,14 @@ VISRTX_DEVICE float latticeRayMarchVolume(ScreenSample &ss,
       const vec3 p = objRay.org + objRay.dir * nextSampleT;
 
       const float s = sampleValue(samplerState, field, p);
-      if (!SkipMissingFieldSamples || !glm::isnan(s)) {
+      if (HasEmission || !glm::isnan(s)) {
         typename Medium::Sample co;
-        if (!medium.classify(p, s, co))
+        vec3 j;
+        if constexpr (HasEmission) {
+          if (!medium.classify(
+                  p, s, co, nullptr, march.emission ? &j : nullptr))
+            goto finishMarch;
+        } else if (!medium.classify(p, s, co))
           goto finishMarch;
         const float stepTau =
             march.transmittance ? medium.marchOpticalDepth(co, dt) : 0.f;
@@ -734,6 +754,17 @@ VISRTX_DEVICE float latticeRayMarchVolume(ScreenSample &ss,
             : medium.stepOpacity(co, dt);
         const float T =
             march.transmittance ? *march.transmittance : 1.f - opacity;
+        if constexpr (HasEmission) {
+          if (march.emission) {
+            const float integral =
+                co.extinction * dt < std::numeric_limits<float>::epsilon()
+                ? dt
+                : stepAlpha / co.extinction;
+            // The attenuated step length can underflow even when its
+            // product with an HDR source is visible.
+            *march.emission += vec3((double(T) * integral) * glm::dvec3(j));
+          }
+        }
         if constexpr (Medium::event == VolumeEvent::Scatter) {
           if (scatter && stepAlpha > 0.f) {
             // Adjacent bins share the same floating-point endpoint. Gaps

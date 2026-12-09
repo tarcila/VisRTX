@@ -188,6 +188,7 @@ struct VolumeMarch
   vec3 *albedo{nullptr};
   vec3 *normal{nullptr};
   VolumeScatterSample *scatter{nullptr};
+  vec3 *emission{nullptr}; // radiance only; never evaluated for shadows
   // In/out throughput on HDR volume-source paths. Coverage can round to one
   // while a bright source still contributes appreciable radiance.
   float *transmittance{nullptr};

@@ -678,6 +678,8 @@ VISRTX_GLOBAL void __raygen__()
 
       auto volumeSample = sampleDistanceAllVolumes(
           ss, volumeRay, RayType::PRIMARY, isFirstBounce);
+      sample.color += applyFogVisibility(
+          sampleContribution * volumeSample.emission, appearanceWeight);
 
       if (volumeSample.event != VolumeEvent::None) {
         accumulateValue(sample.opacity, 1.0f, sample.opacity);
