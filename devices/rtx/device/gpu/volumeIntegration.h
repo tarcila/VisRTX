@@ -87,7 +87,7 @@ VISRTX_DEVICE float sampleDistanceVolume(ScreenSample &ss,
     const VolumeHit &hit,
     vec3 &albedo,
     bool &didScatter,
-    vec3 &segmentEmission,
+    MdlVolumeSegmentSample &segment,
     vec3 *normal = nullptr)
 {
   const auto callable =
@@ -99,8 +99,7 @@ VISRTX_DEVICE float sampleDistanceVolume(ScreenSample &ss,
         &albedo,
         &didScatter,
         normal,
-        &segmentEmission);
-  segmentEmission = vec3(0.f);
+        &segment);
   return optixDirectCall<float>(
       callable, &ss, &hit, &albedo, &didScatter, normal);
 }
@@ -243,20 +242,21 @@ VISRTX_DEVICE VolumeDistanceSample sampleDistanceAllVolumes(
     if (!hit.foundHit)
       break;
     hit.localRay.t.upper = glm::min(ray.t.upper, hit.localRay.t.upper);
-    vec3 segmentEmission;
+    MdlVolumeSegmentSample segment;
     bool didScatter = false;
     const float depth = sampleDistanceVolume(ss,
         hit,
         sample.albedo,
         didScatter,
-        segmentEmission,
+        segment,
         needNormal ? &sample.normal : nullptr);
-    sample.emission += segmentEmission;
+    sample.emission += segment.emission;
     if (didScatter) {
       sample.depth = depth;
       sample.event = volumeEvent(*hit.volume);
-      if (hit.volume->type == VolumeType::PRINCIPLED)
-        sample.anisotropy = hit.volume->data.principled.anisotropy;
+      sample.anisotropy = hit.volume->type == VolumeType::PRINCIPLED
+          ? hit.volume->data.principled.anisotropy
+          : segment.directionalBias;
       sample.objID = hit.volume->id;
       sample.instID = hit.instance->id;
       break;

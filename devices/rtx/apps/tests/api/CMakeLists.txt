@@ -45,8 +45,19 @@ if (VISRTX_ENABLE_MDL_SUPPORT)
   make_test(TestMdlSceneData)
   make_test(TestMdlVolumeParity)
   make_test(TestMdlVolumeEmission)
+  make_test(TestMdlVolumePhase)
   make_test(TestMdlVolumeSingleScatter)
   make_test(TestMdlVolumeContract)
+  make_test(TestPhysicalVolumeEquivalence)
+  target_include_directories(TestPhysicalVolumeEquivalence PRIVATE
+    ${CMAKE_CURRENT_LIST_DIR}/../../../external/nanovdb/include)
+  # Optional: read the compressed Disney cloud. The generated CTest grid
+  # needs neither zlib nor a scene asset.
+  find_package(ZLIB QUIET)
+  if(ZLIB_FOUND)
+    target_compile_definitions(TestPhysicalVolumeEquivalence PRIVATE NANOVDB_USE_ZIP)
+    target_link_libraries(TestPhysicalVolumeEquivalence PRIVATE ZLIB::ZLIB)
+  endif()
   make_test(TestMdlVolumeFields)
   target_include_directories(TestMdlVolumeFields PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/../../../external/nanovdb/include)
@@ -55,9 +66,9 @@ if (VISRTX_ENABLE_MDL_SUPPORT)
   make_test(TestMdlVolumeState)
   make_test(TestMdlVolumeUpdates)
   make_test(TestMdlVolumeResources)
-  set_tests_properties(TestMdlVolumeParity TestMdlVolumeEmission TestMdlVolumeSingleScatter
-    TestMdlVolumeContract TestMdlVolumeFields TestMdlVolumeState
-    TestMdlVolumeUpdates TestMdlVolumeResources
+  set_tests_properties(TestMdlVolumeParity TestMdlVolumeEmission TestMdlVolumePhase
+    TestMdlVolumeSingleScatter TestMdlVolumeContract TestPhysicalVolumeEquivalence
+    TestMdlVolumeFields TestMdlVolumeState TestMdlVolumeUpdates TestMdlVolumeResources
     PROPERTIES TIMEOUT 300)
 endif()
 make_test(TestQuadLightShaping)
