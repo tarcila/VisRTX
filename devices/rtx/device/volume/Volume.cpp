@@ -63,6 +63,11 @@ void Volume::markFinalized()
   // No BLAS bump — most volume finalizations are TF tweaks; AABB stays put.
 }
 
+bool Volume::emitterBounds(box3 &) const
+{
+  return false;
+}
+
 bool Volume::isVisible() const
 {
   return m_visible;

@@ -198,6 +198,7 @@ struct VolumeHit
 {
   const VolumeGPUData *volume{nullptr};
   const InstanceVolumeGPUData *instance{nullptr};
+  uint32_t domainIndex;
   Ray localRay;
 
   bool foundHit;

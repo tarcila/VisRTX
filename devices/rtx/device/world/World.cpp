@@ -37,6 +37,7 @@
 #include "Intersectors_ptx.h"
 #include "array/ObjectArray.h"
 #include "gpu/gpu_objects.h"
+#include "gpu/volumeLightMeasure.h"
 #include "optix_visrtx.h"
 #include "surface/Surface.h"
 #include "utility/AnariTypeHelpers.h"
@@ -138,14 +139,19 @@ bool World::getProperty(const std::string_view &name,
   // Lights (m_instanceLightGPUData). The framebuffer cannot distinguish a
   // non-emissive surface from a zero-radiance light, so tests assert the
   // exclusion here.
-  if (name == "numLightInstances" && type == ANARI_UINT32) {
+  bool volumeCount = false;
+#ifdef VISRTX_TEST_VOLUME_EMITTER_SNAPSHOT
+  volumeCount = name == "visrtx.test.volumeEmitterCount";
+#endif
+  if ((name == "numLightInstances" || volumeCount) && type == ANARI_UINT32) {
     if (flags & ANARI_WAIT) {
       deviceState()->commitBuffer.flush();
       rebuildWorld();
     }
     if (preparationFailed())
       return false;
-    const auto count = uint32_t(m_instanceLightGPUData.size());
+    const auto count = uint32_t(
+        volumeCount ? m_volumeEmitters.size() : m_instanceLightGPUData.size());
     std::memcpy(ptr, &count, sizeof(count));
     return true;
   }
@@ -230,6 +236,9 @@ WorldGPUData World::gpuData() const
   retval.numSurfaceInstances = m_instanceSurfaceGPUData.size();
   retval.surfacesTraversable = m_traversableSurfaces;
 
+  retval.volumeEmitters = m_volumeEmitters.dataDevice();
+  retval.numVolumeEmitters = m_volumeEmitters.size();
+  retval.hasUnregisteredVolumeEmitter = m_hasUnregisteredVolumeEmitter;
   retval.volumeInstances = m_instanceVolumeGPUData.dataDevice();
   retval.numVolumeInstances = m_instanceVolumeGPUData.size();
   retval.volumesTraversable = m_traversableVolumes;
@@ -340,6 +349,7 @@ void World::rebuildWorld()
     // builds. Upload their final values together, including proxy flag edits.
     if (!uploadArrays(m_instanceSurfaceGPUData,
             m_instanceVolumeGPUData,
+            m_volumeEmitters,
             m_instanceLightGPUData,
             m_instanceHdriLightGPUData,
             m_lightProxyGPUData,
@@ -593,6 +603,8 @@ void World::buildInstanceSurfaceGPUData()
 void World::buildInstanceVolumeGPUData()
 {
   m_instanceVolumeGPUData.resize(m_numVolumeInstances, false);
+  std::vector<VolumeEmitterGPUData> emitters;
+  m_hasUnregisteredVolumeEmitter = false;
 
   int instID = 0;
   std::for_each(m_instances.begin(), m_instances.end(), [&](auto *inst) {
@@ -613,10 +625,36 @@ void World::buildInstanceVolumeGPUData()
       g.worldToObject = w2o;
       g.volumes = group->volumeGPUIndices().data();
       g.id = id;
+#ifdef USE_MDL
+      bool finiteInverse = true;
+      for (int row = 0; row < 3; ++row)
+        for (int col = 0; col < 4; ++col)
+          finiteInverse &= std::isfinite(w2o[row][col]);
+      // Snapshot in TLAS/GAS order, independent of camera and point radiance.
+      for (uint32_t k = 0; k < group->volumes().size(); ++k) {
+        box3 bounds;
+        if (!group->volumes()[k]->emitterBounds(bounds))
+          continue;
+        const double v =
+            volumeLightMeasure(o2wMat4, bounds.lower, bounds.upper);
+        if (v > 0. && finiteInverse)
+          emitters.push_back({uint32_t(instID), k, v});
+        else
+          m_hasUnregisteredVolumeEmitter = true;
+      }
+#endif
       vd[instID++] = g;
     }
   });
 
+#ifdef VISRTX_TEST_VOLUME_EMITTER_LIMIT
+  if (emitters.size() > VISRTX_TEST_VOLUME_EMITTER_LIMIT) {
+    emitters.resize(VISRTX_TEST_VOLUME_EMITTER_LIMIT);
+    m_hasUnregisteredVolumeEmitter = true;
+  }
+#endif
+  m_volumeEmitters.resize(emitters.size(), false);
+  std::copy(emitters.begin(), emitters.end(), m_volumeEmitters.begin());
   // Published with the other tracing records at the end of rebuildWorld().
 }
 

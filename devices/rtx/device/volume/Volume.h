@@ -44,6 +44,8 @@ struct Volume : public RegisteredObject<VolumeGPUData>
   void markFinalized() override;
 
   bool isVisible() const;
+  // Full object-space proposal box when this domain may emit.
+  virtual bool emitterBounds(box3 &) const;
 
   OptixBuildInput buildInput() const;
 

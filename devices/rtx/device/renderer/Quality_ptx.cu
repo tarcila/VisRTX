@@ -43,6 +43,7 @@
 #include "gpu/renderer/common.h"
 #include "gpu/renderer/fog.h"
 #include "gpu/renderer/shadowTransmittance.h"
+#include "gpu/renderer/volumeEmitterLighting.h"
 #include "gpu/sampleLight.h"
 #include "gpu/sampleOrdinal.h"
 #include "gpu/shadingState.h"
@@ -648,6 +649,8 @@ VISRTX_GLOBAL void __raygen__()
     // of alpha cutouts must not starve the indirect-bounce budget.
     int bounceDepth = 0;
     int transparencyDepth = 0;
+    bool ownsVolumeEmission = false;
+    vec3 volumeReceiver(0.f);
     while (bounceDepth < qualityParams.maxRayDepth) {
       const bool isFirstBounce = bounceDepth == 0 && transparencyDepth == 0;
       // A coverage pass-through keeps the camera's direction, so the ray still
@@ -674,8 +677,18 @@ VISRTX_GLOBAL void __raygen__()
       float volumeUpperBound = surfaceHit.foundHit ? surfaceHit.t : ray.t.upper;
       auto volumeRay = Ray{ray.org, ray.dir, {ray.t.lower, volumeUpperBound}};
 
-      auto volumeSample = sampleDistanceAllVolumes(
-          ss, volumeRay, RayType::PRIMARY, isFirstBounce);
+      auto volumeSample = sampleDistanceAllVolumes(ss,
+          volumeRay,
+          RayType::PRIMARY,
+          isFirstBounce,
+          ownsVolumeEmission ? &volumeReceiver : nullptr);
+      const bool canOwnVolume = frameData.world.numVolumeEmitters
+          && bounceDepth + 1 < qualityParams.maxRayDepth;
+      const int layers = qualityParams.maxTransparencyDepth - transparencyDepth;
+      auto mediumT = [&](const Ray &r) {
+        return volumeShadowTransmittance(ss, r, /*preserveTransmittance=*/true).x;
+      };
+
       sample.color += applyFogVisibility(
           sampleContribution * volumeSample.emission, appearanceWeight);
 
@@ -742,6 +755,22 @@ VISRTX_GLOBAL void __raygen__()
           }
         }
 
+        if (canOwnVolume) {
+          const vec3 direct = sampleVolumeLighting(
+              ss,
+              scatterPos,
+              scatterPos,
+              true,
+              layers,
+              [&](const vec3 &wi) {
+                return volumeSample.albedo
+                    * evaluatePhase(
+                        volumeSample.anisotropy, dot(ray.dir, wi));
+              },
+              mediumT);
+          sample.color +=
+              applyFogVisibility(sampleContribution * direct, appearanceWeight);
+        }
         sampleContribution *= volumeSample.albedo;
         if (shouldTerminatePath(ss,
                 bounceDepth,
@@ -763,6 +792,8 @@ VISRTX_GLOBAL void __raygen__()
         // (or a surface) between the collision and the shifted origin.
         ray = Ray{scatterPos, scatterDir};
         lastScatterOrigin = ray.org;
+        ownsVolumeEmission = canOwnVolume;
+        volumeReceiver = scatterPos;
         // The volume NEE above already sampled the environment at this scatter
         // point, so the continuation ray must not re-deposit it on a miss
         // (bsdfPdf = 0 => w_bsdf = 0). Env MIS for volumes is left as-is.
@@ -883,6 +914,27 @@ VISRTX_GLOBAL void __raygen__()
         // bump-mapped surfaces.
         const vec3 shadowOrigin =
             shadingHitpoint(surfaceHit) + surfaceHit.Ng * surfaceHit.epsilon;
+        const auto receiver = frameData.world.numVolumeEmitters
+            ? volumeLightReceiver(shadingState, *surfaceHit.material)
+            : VolumeLightReceiver::None;
+        const bool coverContinuation = canOwnVolume
+            && receiver == VolumeLightReceiver::MatchedContinuation;
+        // Matte's NEE is direct lighting even at terminal depth. No matte
+        // continuation can supply a containing box or claim traversal emission.
+        if (coverContinuation || receiver == VolumeLightReceiver::EvalOnly) {
+          const vec3 direct = sampleVolumeLighting(
+              ss,
+              surfaceHit.hitpoint,
+              surfaceHit.hitpoint + surfaceHit.Ng * surfaceHit.epsilon,
+              coverContinuation,
+              layers,
+              [&](const vec3 &wi) {
+                return materialEvalBsdf(shadingState, -ray.dir, wi);
+              },
+              mediumT);
+          sample.color += applyFogVisibility(
+              sampleContribution * opacity * direct, surfaceAppearanceWeight);
+        }
         const SurfaceLightSample lightPick = sampleLights(ss,
             frameData,
             shadowOrigin,
@@ -1033,6 +1085,9 @@ VISRTX_GLOBAL void __raygen__()
           nextQmc.u[d] =
               owenSobol(sampleIdx, kSobolDimNextRay0 + uint32_t(d), qmcSeed);
         auto nextRay = materialNextRay(shadingState, ray, ss.rs, &nextQmc);
+        ownsVolumeEmission = coverContinuation && nextRay.pdf > 0.f
+            && isfinite(nextRay.pdf) && !continuesThroughSurface(nextRay);
+        volumeReceiver = surfaceHit.hitpoint;
         sampleContribution *= nextRay.contributionWeight;
 
         // Carry the bounce's solid-angle pdf for the env-MIS weight at a miss.

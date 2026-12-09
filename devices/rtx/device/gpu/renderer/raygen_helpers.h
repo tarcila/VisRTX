@@ -121,7 +121,8 @@ VISRTX_DEVICE void renderPixel(
     constexpr float MIN_NORMAL_LENGTH = 1e-6f;
     const vec3 FALLBACK_NORMAL(0.f, 0.f, 0.f);
 
-    // TF appearance can be HDR, independent of the scene's light sources.
+    // TF appearance, like MDL emission, can be HDR. Camera transport in a
+    // volume scene must not depend on the direct-light proposal snapshot.
     const bool trackVolumeT = !std::is_same_v<Scatter, std::nullptr_t>
         && frameData.world.numVolumeInstances != 0;
     while (trackVolumeT ? glm::any(glm::greaterThan(remainingT, vec3(0.f)))
