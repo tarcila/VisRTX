@@ -441,6 +441,8 @@ VISRTX_CALLABLE bool scene_data_isvalid(TextureHandler const *self_base,
     ShadingStateMaterial *state,
     unsigned scene_data_id)
 {
+  if (self_base->sceneDataFloat && self_base->sceneDataFloat->id == scene_data_id)
+    return true;
   const auto slot = sceneDataSlot(self_base, scene_data_id);
   return slot < 5 && (self_base->attributePresentMask & (1u << slot));
 }
@@ -507,6 +509,8 @@ VISRTX_CALLABLE float scene_data_lookup_float(TextureHandler const *self_base,
     float const default_value,
     bool uniform_lookup)
 {
+  if (self_base->sceneDataFloat && self_base->sceneDataFloat->id == scene_data_id)
+    return uniform_lookup ? default_value : self_base->sceneDataFloat->value;
   vec4 value;
   return sceneDataValue(self_base, state, scene_data_id, uniform_lookup, value)
       ? value.x
@@ -520,7 +524,6 @@ VISRTX_CALLABLE void scene_data_lookup_int4(int result[4],
     int const default_value[4],
     bool uniform_lookup)
 {
-  // just return default value
   result[0] = default_value[0];
   result[1] = default_value[1];
   result[2] = default_value[2];
@@ -534,7 +537,6 @@ VISRTX_CALLABLE void scene_data_lookup_int3(int result[3],
     int const default_value[3],
     bool uniform_lookup)
 {
-  // just return default value
   result[0] = default_value[0];
   result[1] = default_value[1];
   result[2] = default_value[2];
@@ -547,7 +549,6 @@ VISRTX_CALLABLE void scene_data_lookup_int2(int result[2],
     int const default_value[2],
     bool uniform_lookup)
 {
-  // just return default value
   result[0] = default_value[0];
   result[1] = default_value[1];
 }
@@ -558,7 +559,6 @@ VISRTX_CALLABLE int scene_data_lookup_int(TextureHandler const *self_base,
     int default_value,
     bool uniform_lookup)
 {
-  // just return default value
   return default_value;
 }
 
@@ -569,7 +569,6 @@ VISRTX_CALLABLE void scene_data_lookup_float4x4(float result[16],
     float const default_value[16],
     bool uniform_lookup)
 {
-  // just return default value
   for (int i = 0; i < 16; ++i)
     result[i] = default_value[i];
 }
