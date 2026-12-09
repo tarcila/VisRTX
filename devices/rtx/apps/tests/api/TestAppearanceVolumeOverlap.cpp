@@ -51,7 +51,8 @@ int run(anari::Device d, const char *renderer)
                    float blue,
                    float alpha,
                    unsigned id,
-                   float tolerance = .01f) {
+                   float tolerance = .01f,
+                   float green = 0.f) {
     anari::setParameterArray1D(
         d, w, "instance", instances.begin(), instances.size());
     anari::commitParameters(d, w);
@@ -59,7 +60,7 @@ int run(anari::Device d, const char *renderer)
     anari::wait(d, f);
     const auto p = channel<Vec4>(d, f, "channel.color", {1, 1})[0];
     const auto object = channel<unsigned>(d, f, "channel.objectId", {1, 1})[0];
-    const Vec4 expected{red, 0, blue, alpha};
+    const Vec4 expected{red, green, blue, alpha};
     bool ok = object == id;
     for (int i = 0; i < 4; ++i)
       ok &= std::abs(p[i] - expected[i]) <= tolerance;
@@ -70,7 +71,7 @@ int run(anari::Device d, const char *renderer)
           && std::abs(p[2] / p[3] - blue / alpha) <= .01f;
     if (!ok) {
       fprintf(stderr,
-          "%s/%s: got (%g,%g,%g,%g) ID %u; expected (%g,0,%g,%g) ID %u\n",
+          "%s/%s: got (%g,%g,%g,%g) ID %u; expected (%g,%g,%g,%g) ID %u\n",
           renderer,
           label,
           p[0],
@@ -79,6 +80,7 @@ int run(anari::Device d, const char *renderer)
           p[3],
           object,
           red,
+          green,
           blue,
           alpha,
           id);
@@ -164,6 +166,20 @@ int run(anari::Device d, const char *renderer)
       total * (1 - redShare),
       total,
       2);
+  // Extinction rates .5, 1, 1.5 over a unit of shared world distance.
+  auto green = slab(d, Vec3{0, 1, 0}, -std::expm1(-1.f), 3);
+  const ObjectOwner greenOwner(d, green);
+  anari::setParameter(d, red, "opacity", -std::expm1(-.5f));
+  anari::setParameter(d, blue, "opacity", -std::expm1(-1.5f));
+  anari::commitParameters(d, red);
+  anari::commitParameters(d, blue);
+  auto rgb = place(d, {red, green, blue}, 1, 1, 18);
+  auto bgr = place(d, {blue, green, red}, 1, 1, 19);
+  const ObjectOwner rgbOwner(d, rgb), bgrOwner(d, bgr);
+  const float coverage = -std::expm1(-3.f);
+  for (auto bindingOrder : {rgb, bgr})
+    check("three media", {bindingOrder}, coverage / 6, coverage / 2,
+        coverage, 2, .002f, coverage / 3);
   return failures;
 }
 } // namespace

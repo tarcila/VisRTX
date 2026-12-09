@@ -37,11 +37,12 @@ struct IntervalOutput
 };
 struct AppearanceOutput
 {
-  visrtx::vec3 color{}, normal{};
+  visrtx::vec3 color{}, normal{}, radiance{};
   float alpha{}, depth{};
   unsigned object{~0u}, instance{~0u};
   uint64_t state{}, increment{}, expectedState{};
   float phase{};
+  double totalTau{}, memberTau{};
 };
 struct SecondaryOutput
 {
@@ -66,6 +67,7 @@ struct Params
   unsigned draws;
   SecondaryOutput *secondary;
   bool opaque, ao;
+  bool prefix{}, unitLight{};
 };
 } // namespace probe
 
@@ -123,6 +125,19 @@ VISRTX_GLOBAL void __raygen__secondaryProbe()
   }
 }
 
+struct UnitLight
+{
+  VISRTX_DEVICE bool enabled() const
+  {
+    return probeParams.unitLight;
+  }
+  VISRTX_DEVICE vec3 operator()(
+      ScreenSample &, const Ray &, const VolumeScatterSample &s) const
+  {
+    return s.weight;
+  }
+};
+
 VISRTX_GLOBAL void __raygen__appearanceProbe()
 {
   ScreenSample ss{};
@@ -154,8 +169,21 @@ VISRTX_GLOBAL void __raygen__appearanceProbe()
         nullptr);
     out.color = colors.appearance;
   } else {
-    const auto result = marchAppearance(ss, ray, 1.f, true);
+    const auto result = probeParams.tiny
+        ? marchAppearance<UnitLight, 1>(ss, ray, 1.f, true, UnitLight{})
+        : marchAppearance<UnitLight, 16>(ss, ray, 1.f, true, UnitLight{});
+    if (probeParams.prefix) {
+      VolumeInterval list[1]; // exercise prefix reconstruction from replay
+      detail::IntervalSource src{ss, ray, nullptr, 0};
+      detail::collectIntervals(src, list);
+      detail::AppearanceComponent c{
+          src, ray.t.lower, ray.t.upper, 1.f, out.phase, false};
+      const auto p = c.prefix(1.5, {2, 0}, false);
+      out.totalTau = p.totalTau;
+      out.memberTau = p.memberTau;
+    }
     out.color = result.color;
+    out.radiance = result.radiance;
     out.alpha = result.opacity;
     out.depth = result.depth;
     out.object = result.objID;

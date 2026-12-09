@@ -222,28 +222,20 @@ VISRTX_DEVICE bool collectIntervals(
   return collect.count != 0;
 }
 
-} // namespace detail
-
-// Visit the clipped union of each occurrence's support. Unlike an active-set
-// sweep, a nested volume cannot split another occurrence's tracking stream.
-template <int Capacity = 8, typename Visitor>
-VISRTX_DEVICE void forEachOccurrenceInterval(
-    ScreenSample &ss, const Ray &clipped, Visitor &&visit)
+// Replay the clipped unions from an already collected source. A nested
+// occurrence cannot split its neighbor's support or restart its lattice.
+template <typename Visitor>
+VISRTX_DEVICE void forEachOccurrenceRun(
+    const IntervalSource &src, Visitor &&visit)
 {
-  using namespace detail;
-  VolumeInterval list[Capacity];
-  IntervalSource src{ss, clipped, nullptr, 0};
-  if (!collectIntervals(src, list))
-    return;
   IntervalQuery next{IntervalOp::NextPiece};
-  VolumeHit run{};
-  VolumeOccurrenceKey key{};
+  VolumeInterval run{};
   for (int i = 0;;) {
     VolumeInterval piece;
     if (src.list) {
       if (i == src.count)
         break;
-      piece = list[i++];
+      piece = src.list[i++];
     } else {
       src.query(next);
       if (!next.found)
@@ -254,16 +246,60 @@ VISRTX_DEVICE void forEachOccurrenceInterval(
       next.hasAfter = true;
       next.found = false;
     }
-    if (!run.foundHit || key < piece.key || run.localRay.t.upper < piece.lo) {
-      if (run.foundHit && !visit(run))
+    if (!run.hit.foundHit || run.key < piece.key || run.hi < piece.lo) {
+      if (run.hit.foundHit && !visit(run))
         return;
-      key = piece.key;
-      run = piece.hit;
-    } else
-      run.localRay.t.upper = fmaxf(run.localRay.t.upper, piece.hi);
+      run = piece;
+    } else {
+      run.hi = fmaxf(run.hi, piece.hi);
+      run.hit.localRay.t.upper = run.hi;
+    }
   }
-  if (run.foundHit)
+  if (run.hit.foundHit)
     visit(run);
+}
+
+// A component ends at a vacuum gap or where unrelated occurrences merely
+// touch. Do not launch a coefficient prepass for isolated supports.
+template <typename Visitor>
+VISRTX_DEVICE void forEachVolumeComponent(
+    const IntervalSource &src, Visitor &&visit)
+{
+  for (float lo = src.ray.t.lower; lo < src.ray.t.upper;) {
+    float hi = src.nextBoundary(lo);
+    MemberCursor members{src, lo};
+    VolumeInterval first, second;
+    if (members.next(first)) {
+      bool mixed = members.next(second);
+      float left = lo;
+      while (hi < src.ray.t.upper) {
+        const auto edge = compareMembership(src, left, hi);
+        if (edge == Membership::Disjoint)
+          break;
+        mixed |= edge == Membership::Connected;
+        left = hi;
+        hi = src.nextBoundary(left);
+      }
+      first.hit.localRay.t = {lo, hi};
+      if (!visit(lo, hi, mixed ? nullptr : &first.hit))
+        return;
+    }
+    lo = hi;
+  }
+}
+
+} // namespace detail
+
+template <int Capacity = 8, typename Visitor>
+VISRTX_DEVICE void forEachOccurrenceInterval(
+    ScreenSample &ss, const Ray &clipped, Visitor &&visit)
+{
+  using namespace detail;
+  VolumeInterval list[Capacity];
+  IntervalSource src{ss, clipped, nullptr, 0};
+  if (collectIntervals(src, list))
+    forEachOccurrenceRun(
+        src, [&](const VolumeInterval &v) { return visit(v.hit); });
 }
 
 // Valid for the duration of the segment visitor. Each call starts at the

@@ -587,6 +587,7 @@ struct Medium
   float unitDistance{1.f};
   unsigned binding{};
   float supportLo{}, supportHi{1.f};
+  bool rotate{}, physical{};
 };
 
 template <typename Scene>
@@ -700,7 +701,8 @@ void runMarchFixture(OptixDeviceContext ctx,
 {
   const float nan = std::numeric_limits<float>::quiet_NaN();
   const float values[] = {0, 1, 0, 1, 0, 1, 0, 1};
-  const float holes[] = {nan, nan, nan, nan, nan, nan, nan, nan};
+  // The ray sees NaN at x=.25, but the same macrocell also contains matter.
+  const float holes[] = {nan, 1, nan, 1, nan, 1, nan, 1};
   Texture gradient(cudaCreateChannelDesc<float>(),
       {2, 2, 2},
       values,
@@ -791,7 +793,7 @@ void runMarchFixture(OptixDeviceContext ctx,
     for (auto m : media) {
       const int index = volumes.size();
       auto &v = volumes.emplace_back();
-      v.id = 100 - m.key;
+      v.id = 100 - m.key - m.binding;
       v.bounds = {{0, 0, m.supportLo}, {1, 1, m.supportHi}};
       v.stepSize = m.step;
       v.type = VolumeType::TF1D;
@@ -805,6 +807,13 @@ void runMarchFixture(OptixDeviceContext ctx,
       tf.oneOverUnitDistance = 1.f / m.unitDistance;
       tf.uniformOpacity = m.alpha;
       tf.uniformColor = m.blue ? vec3(0, 0, 1) : vec3(1, 0, 0);
+      if (m.physical) {
+        v.type = VolumeType::PRINCIPLED;
+        v.data.principled = {};
+        v.data.principled.density = 1.f;
+        v.data.principled.scattering = vec3(0, .5f, 0);
+        v.data.principled.globalDensityMax = 1.f;
+      }
       auto &iv = placements.emplace_back();
       iv.id = 200 - m.key;
       iv.placement = m.key;
@@ -820,6 +829,15 @@ void runMarchFixture(OptixDeviceContext ctx,
       inst.transform[0] = inst.transform[5] = 1;
       inst.transform[10] = m.hi - m.lo;
       inst.transform[11] = m.lo;
+      if (m.rotate) {
+        // Turn local +x onto world +z before scaling along the world ray.
+        inst.transform[0] = inst.transform[10] = 0;
+        inst.transform[2] = -1;
+        inst.transform[3] = 1;
+        inst.transform[8] = m.hi - m.lo;
+        iv.worldToObject[0] = vec4(0, 0, 1.f / (m.hi - m.lo), 0);
+        iv.worldToObject[2] = vec4(-1, 0, 0, 1);
+      }
       inst.traversableHandle = gas;
     }
     if (secondary) {
@@ -866,7 +884,10 @@ void runMarchFixture(OptixDeviceContext ctx,
         pipeline, nullptr, store.upload(&p), sizeof(p), &sbt, 1, 1, 1));
     AppearanceOutput out;
     check(cudaMemcpy(&out, p.appearance, sizeof(out), cudaMemcpyDeviceToHost));
-    require(out.state == out.expectedState,
+    if (!p.unitLight && out.state != out.expectedState)
+      std::cerr << "trace end=" << end << " alpha=" << out.alpha
+                << " depth=" << out.depth << " expected draws=" << draws << '\n';
+    require(p.unitLight || out.state == out.expectedState,
         "unexpected appearance RNG consumption");
     return out;
   };
@@ -898,6 +919,28 @@ void runMarchFixture(OptixDeviceContext ctx,
             && out.instance == 197 && out.normal == vec3(0, -1, 0),
         "weighted overlap and strongest extinction");
   }
+  // The lower occurrence key need not start first. Red spans [0,3];
+  // blue shares [1,2]. Both have sigma=ln(2), so the three unit spans
+  // deposit 1/2 red, 3/16 of each color, then 1/16 red.
+  for (bool innerKeyFirst : {true, false}) {
+    Medium outer{0, 3, .5f, .125f, innerKeyFirst ? 3u : 2u};
+    Medium inner{1, 2, .5f, .25f, innerKeyFirst ? 2u : 3u, true};
+    for (bool innerListedFirst : {true, false}) {
+      scene(innerListedFirst ? std::vector<Medium>{inner, outer}
+                             : std::vector<Medium>{outer, inner});
+      for (bool replay : {false, true}) {
+        p.tiny = replay;
+        const auto out = trace(3, 1);
+        require(std::abs(out.alpha - 15.f / 16) < 1.e-5f
+                && std::abs(out.color.x - .75f) < 1.e-5f
+                && std::abs(out.color.z - 3.f / 16) < 1.e-5f
+                && out.object == 100 - outer.key
+                && out.instance == 200 - outer.key,
+            "nested occurrence lost outer support or mixed contribution");
+      }
+    }
+  }
+  p.tiny = false;
   // The transformed blue field contributes only on its back half
   // [1.375,1.625]. Sampling in the red field's coordinates or ignoring its
   // texture transfer function changes both the color and optical depth.
@@ -908,22 +951,106 @@ void runMarchFixture(OptixDeviceContext ctx,
   require(close(textured.alpha, alphaTexture) && close(textured.color.z, blue)
           && close(textured.color.x, alphaTexture - blue),
       "transformed field and transfer function");
-  // Coarse-only crossing at z=1.0145. Insert a transparent finer grid
-  // across that crossing; its step is local and scaled by insert length.
-  scene({a});
-  auto coarse = trace(2, 1);
-  Medium fine{1.011f, 1.031f, 0.f, 1.f / 256, 3, true};
-  scene({a, fine});
-  p.lower = .003f;
-  auto split = trace(2, 1);
-  const double h = double(fine.hi - fine.lo) * fine.step;
-  const double crossing = 1 + std::log(.99) / std::log(.5);
-  const double cell = std::floor((crossing - p.lower) / h);
-  require(close(coarse.alpha, .5f) && close(split.alpha, .5f)
-          && std::abs(split.depth - coarse.depth) <= a.step
-          && std::abs(split.depth - (p.lower + (cell + split.phase) * h))
-              < 2.e-6,
-      "fine transparent insert changed extinction or crossing lattice");
+  // The isolated coarse cell samples the blue half, even when clipped.
+  // A fine grid across the step must not average blue with the vacuum half.
+  Medium coarseStep{1, 2, 0.f, 1.f, 2, true, 4};
+  Medium insert{1.125f, 1.875f, 0.f, 1.f / 32, 3};
+  for (float end : {2.f, 1.78f}) {
+    scene({coarseStep});
+    auto coarse = trace(end, 1);
+    require(close(coarse.alpha, .75f) && close(coarse.color.z, .75f)
+            && close(coarse.depth, 1 + (end - 1) * coarse.phase),
+        "isolated coarse texture oracle");
+    for (bool sparse : {false, true}) {
+      insert.field = sparse ? 1 : 0;
+      insert.alpha = sparse ? .95f : 0.f;
+      scene({coarseStep, insert});
+      for (bool replay : {false, true}) {
+        p.tiny = replay;
+        auto split = trace(end, 1);
+        require(split.color == coarse.color && split.depth == coarse.depth
+                && split.alpha == coarse.alpha && split.object == coarse.object
+                && split.instance == coarse.instance
+                && split.state == coarse.state,
+            "fine null insert changed coarse textured optics or phase");
+      }
+      p.tiny = false;
+    }
+  }
+  // The legacy jitter lands barely inside a partial final step and is the
+  // only nonzero sample. Shrinking its jitter to fit the last cell would
+  // sample the vacuum half and incorrectly classify the whole ray as null.
+  coarseStep.step = .28f;
+  scene({coarseStep});
+  auto tail = trace(1.52f, 1);
+  scene({coarseStep, insert});
+  auto tailWithHole = trace(1.52f, 1);
+  require(tail.alpha > .3f && tailWithHole.alpha == tail.alpha
+          && tailWithHole.depth == tail.depth,
+      "lost partial-step contributor");
+  // An earlier genuinely mixed group has already committed the shared phase.
+  // Here the next isolated jitter hits the final blue cell but the old
+  // mixed jitter misses it. The null insert must not hide this contributor.
+  auto frontA = a, frontB = b;
+  frontA.lo = frontB.lo = .125f;
+  frontA.hi = frontB.hi = .625f;
+  coarseStep.step = .282f;
+  scene({frontA, frontB, coarseStep});
+  auto afterMixed = trace(1.504f, 2);
+  scene({frontA, frontB, coarseStep, insert});
+  auto afterMixedWithHole = trace(1.504f, 2);
+  require(afterMixedWithHole.color == afterMixed.color
+          && afterMixedWithHole.alpha == afterMixed.alpha
+          && afterMixedWithHole.state == afterMixed.state,
+      "null insert after mixing masked the next isolated jitter");
+  coarseStep.step = 1.f;
+  // A null support can geometrically connect two otherwise disjoint marches.
+  // Neither isolated phase (nor the second march's incoming RNG) may change.
+  scene({coarseStep, later});
+  auto apart = trace(4, 2);
+  Medium bridge{1.5f, 3.5f, .95f, .031f, 8, false, 1};
+  scene({coarseStep, bridge, later});
+  auto joined = trace(4, 2);
+  require(apart.color == joined.color && apart.alpha == joined.alpha
+          && apart.state == joined.state && apart.depth == joined.depth,
+      "null support joined disjoint optical components");
+  // The preview opacity cutoff must not move to an artificial null boundary
+  // even when the two real contributors already form a mixed component.
+  Medium denseA{1, 2, .99f, .6f, 1}, denseB{1, 2, .99f, .6f, 2, true};
+  scene({denseA, denseB});
+  auto dense = trace(2, 1);
+  scene({denseA, denseB, insert});
+  auto padded = trace(2, 1);
+  require(dense.color == padded.color && dense.depth == padded.depth,
+      "null support changed genuinely mixed cutoff");
+  // Genuinely mixed: clipped width .6, not a full coarse step. The
+  // coarse blue coefficient stays frozen while the rotated red grid advances.
+  Medium rotated{.8f, 2.8f, .5f, .07f, 4};
+  rotated.rotate = true;
+  scene({rotated, coarseStep});
+  p.lower = 1.2f;
+  p.prefix = true;
+  auto clipped = trace(1.8f, 1);
+  p.prefix = false;
+  float clippedAlpha = 1 - std::pow(.125f, .6f);
+  require(close(clipped.alpha, clippedAlpha)
+          && close(clipped.color.z, clippedAlpha * 2 / 3)
+          && close(clipped.color.x, clippedAlpha / 3) && clipped.object == 98
+          && std::abs(clipped.depth - (1.2 - std::log(.99) / std::log(8.)))
+              < 2.e-6
+          && std::abs(clipped.totalTau - .3 * std::log(8.)) < 2.e-6
+          && std::abs(clipped.memberTau - .3 * std::log(4.)) < 2.e-6,
+      "rotated mixed clip did not integrate frozen coefficients over actual widths");
+  // Rotate the blue texture itself: along this clip world z is still in
+  // the vacuum half, while local z = 1 - world x is fixed at .75.
+  coarseStep.rotate = true;
+  scene({coarseStep, rotated});
+  p.lower = 1.05f;
+  auto turned = trace(1.4f, 1);
+  const float turnedAlpha = 1 - std::pow(.125f, .35f);
+  require(close(turned.alpha, turnedAlpha)
+          && close(turned.color.z, turnedAlpha * 2 / 3) && turned.object == 98,
+      "rotated texture sampled in world coordinates");
   p.lower = 0;
   b.alpha = .5f;
   scene({b, a});
@@ -948,12 +1075,14 @@ void runMarchFixture(OptixDeviceContext ctx,
   a.field = 2;
   scene({a, b});
   auto edgeOut = trace(2, 1);
-  require(edgeOut.normal == vec3(0) && close(edgeOut.alpha, .5f),
+  require(close(edgeOut.alpha, .5f),
+      "finite sample adjacent to hole lost coverage");
+  require(edgeOut.normal == vec3(0),
       "finite sample adjacent to a NaN must not publish a NaN normal");
   a.field = 0;
   a.alpha = 0;
   scene({a, b});
-  auto empty = trace(2, 1);
+  auto empty = trace(2, 0);
   require(empty.alpha == 0 && empty.color == vec3(0) && empty.object == ~0u,
       "zero extinction");
   a.alpha = .005f;
@@ -964,8 +1093,10 @@ void runMarchFixture(OptixDeviceContext ctx,
       "no threshold crossing");
   a.alpha = 1;
   a.unitDistance = 100;
+  b.field = 0;
+  b.alpha = .125f;
   scene({a, b});
-  require(close(trace(2, 1).alpha, 1 - std::pow(0x1p-24, .01)),
+  require(close(trace(2, 1).alpha, 1 - .875f * std::pow(0x1p-24, .01)),
       "finite opacity-one extinction ceiling");
   // Two disjoint mixed components must share one phase, not consume one per
   // active set or component. Check both opacity stopping conventions.
@@ -986,17 +1117,43 @@ void runMarchFixture(OptixDeviceContext ctx,
   scene({a, b, c, d});
   require(close(trace(4, 1).alpha, 1 - std::pow(.875f, 4)),
       "one phase across disjoint mixed components");
-  std::vector<Medium> many(10, Medium{1, 2, .125f, 1.f / 256, 0});
-  for (unsigned i = 0; i < many.size(); ++i) {
-    many[i].key = i;
-    many[i].blue = i % 2;
+  for (unsigned count : {8u, 9u, 12u}) {
+    std::vector<Medium> many(count, Medium{1, 2, .125f, .13f, 0});
+    for (unsigned i = 0; i < count; ++i) {
+      many[i].binding = i;
+      many[i].key = 0; // distinct bindings of the same placement
+      many[i].blue = i % 2;
+      many[i].step += .013f * i;
+    }
+    scene(many);
+    p.tiny = false;
+    auto in = trace(2, 1);
+    p.tiny = true;
+    auto replay = trace(2, 1);
+    const float alpha = 1 - std::pow(.875f, count);
+    const float blueShare = float(count / 2) / count;
+    require(close(in.alpha, alpha) && close(in.color.z, alpha * blueShare)
+            && close(in.color.x, alpha * (1 - blueShare)) && in.object == 100
+            && in.color == replay.color && in.alpha == replay.alpha
+            && in.depth == replay.depth && in.object == replay.object
+            && in.instance == replay.instance && in.radiance == replay.radiance,
+        "inline/replay coverage, color, radiance or identity");
+    // A native scattering member supplies nonzero radiance via a unit light.
+    // Only replay parity matters here, not the Task 2 proposal distribution.
+    many.back().physical = true;
+    many.back().field = 4;
+    scene(many);
+    p.unitLight = true;
+    p.tiny = false;
+    in = trace(2, 0);
+    p.tiny = true;
+    replay = trace(2, 0);
+    require(in.radiance.y > 0.f && in.radiance == replay.radiance
+            && in.state == replay.state && in.alpha == replay.alpha
+            && in.object == replay.object && in.instance == replay.instance,
+        "native mixed guide or optical output differs on replay");
+    p.unitLight = false;
   }
-  scene(many);
-  auto overflow = trace(2, 1);
-  const float alpha = 1 - std::pow(.875f, 10);
-  require(close(overflow.alpha, alpha) && close(overflow.color.x, alpha * .5f)
-          && close(overflow.color.z, alpha * .5f),
-      "lost or repeated medium on overflow");
 }
 
 void run(ProbeMode mode)
