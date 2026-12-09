@@ -165,6 +165,43 @@ void hdrTransmission()
       0);
 }
 
+void invalidSourcePrefix()
+{
+  LightScene s;
+  s.settings("interactive", 256);
+  s.surfaces({});
+  const Box slab{-1, -1, 2, 1, 1, 3};
+  s.domain(s.mdl, slab);
+  s.domain(s.emitter, slab);
+  s.coefficients({}, {1, 1, 1});
+  anari::setParameter(s.d, s.tf, "color", V3{});
+  anari::commitParameters(s.d, s.tf);
+  s.code(s.source, R"mdl(mdl 1.10; import ::state::*;
+export material main()=material(volume:material_volume(
+    absorption_coefficient:color(2), emission_intensity:
+    state::position().x < .5 ? color(-1,1,1) : color(0)));)mdl");
+  anari::setParameter(s.d, s.emitter, "extinctionMajorant", 2.f);
+  anari::commitParameters(s.d, s.emitter);
+  s.volumes({s.mdl, s.tf, s.emitter});
+  auto backlight = s.own(anari::newObject<anari::Light>(s.d, "directional"));
+  anari::setParameter(s.d, backlight, "direction", V3{0, 0, -1});
+  anari::setParameter(s.d, backlight, "irradiance", float(4 * pi));
+  anari::commitParameters(s.d, backlight);
+  s.list<anari::Light>("light", {backlight});
+  // The emitter's source is invalid along this pencil beam, so its samples
+  // are absent from BOTH camera integrals. A shadow evaluates extinction
+  // only: T_camera*T_shadow = exp(-2*x - 4*(1-x)).
+  const auto c = s.renderImage();
+  near("invalid MDL source excluded from camera coverage",
+      c[3],
+      -std::expm1(-2.),
+      .001);
+  near("invalid MDL source excluded from camera prefix",
+      c[0],
+      std::exp(-2.) * -std::expm1(-2.) / 2,
+      .003);
+}
+
 void tfWithOffAxisEmitter()
 {
   LightScene s;
@@ -368,6 +405,11 @@ void reflections()
     s.settings(mode, 16, 2);
     near("mirror sees bounded source", s.renderImage()[0], 32., .015);
   }
+  // Registration is not a license to suppress camera or delta paths. The
+  // mirror traverses two coextensive registered vacuum emitters, once each.
+  s.volumes({s.emitter, s.emitter});
+  near("mirror owns both overlapping sources", s.renderImage()[0], 64., .03);
+  s.membership(2);
 }
 void containing()
 {
@@ -405,6 +447,7 @@ void containing()
 int main()
 {
   try {
+    invalidSourcePrefix();
     tfWithOffAxisEmitter();
     hdrTransmission();
     matteDirect();

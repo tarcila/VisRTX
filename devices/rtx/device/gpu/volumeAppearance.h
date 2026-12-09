@@ -30,16 +30,52 @@ struct MixedScatterGuide
   double mass{};
   VolumeScatterSample sample{};
 
-  VISRTX_DEVICE void observe(PCGState &rng, float t, float g, vec3 weight)
+  VISRTX_DEVICE bool select(PCGState &rng, double w)
+  {
+    if (!(w > 0.))
+      return false;
+    const bool first = mass == 0.;
+    mass += w;
+    return first || pcg_uniform(&rng) * mass < w;
+  }
+
+  VISRTX_DEVICE void observe(PCGState &rng, float t, float g, glm::dvec3 weight)
   {
     const double w = glm::max(weight.x, glm::max(weight.y, weight.z));
-    if (!(w > 0.))
-      return;
-    mass += w;
-    if (pcg_uniform(&rng) * mass < w)
-      sample = {t, g, weight / float(w)};
+    if (select(rng, w))
+      sample = {t, g, vec3(weight / w)};
   }
 };
+
+// Ask the isolated callable for its actual position, bias and T*sigma_s/pdf.
+// Its scratch march must not deposit opacity, emission, albedo or AOVs again.
+VISRTX_DEVICE void guideSoleScatterer(const AppearanceComponent &component,
+    const VolumeInterval &member,
+    const AppearanceIntegral &entry,
+    bool hdrVolume,
+    MixedScatterGuide &guide)
+{
+  auto &ss = component.src.ss;
+  VolumeScatterSample sample;
+  float T = entry.transmission;
+  VolumeMarch march{entry.opacity, component.inverseRate};
+  march.transmittance = hdrVolume ? &T : nullptr;
+  march.scatter = &sample;
+  // The callable validates MDL emission while classifying camera samples.
+  // Preserve that contract, but discard the isolated emission integral.
+  vec3 unusedEmission(0.f);
+  if (depositAppearanceEmission(
+          ss.frameData->world, member.hit, component.skipRegistered))
+    march.emission = &unusedEmission;
+  rayMarchVolume(ss, member.hit, march);
+  if (glm::any(glm::greaterThan(sample.weight, vec3(0.f)))) {
+    const auto p = component.prefix(sample.t, member.key, hdrVolume);
+    guide.observe(ss.rs,
+        sample.t,
+        sample.anisotropy,
+        exp(-p.otherTau) * glm::dvec3(sample.weight));
+  }
+}
 
 template <int Capacity>
 VISRTX_DEVICE void marchMixedComponent(const AppearanceComponent &component,
@@ -84,7 +120,7 @@ VISRTX_DEVICE void marchMixedComponent(const AppearanceComponent &component,
             physicalSigma += sigma;
             weightedAlbedo += weighted;
             if (guide)
-              atPoint.observe(ss.rs, cell.sampleT, cell.bias, vec3(weighted));
+              atPoint.observe(ss.rs, cell.sampleT, cell.bias, weighted);
           } else if (!emissionOnly)
             weightedColor += weighted;
           const float priority = exactOpaque ? INFINITY : sigma;
@@ -111,13 +147,15 @@ VISRTX_DEVICE void marchMixedComponent(const AppearanceComponent &component,
       albedo += integral * weightedAlbedo;
       radiance += integral * source;
       physicalOpacity += integral * physicalSigma;
-      if (guide && atPoint.mass > 0.) {
-        const float t = float(component.lo + (start + component.phase * ds));
-        guide->observe(ss.rs,
-            t,
-            atPoint.sample.anisotropy,
-            vec3(
-                (atPoint.mass * integral) * glm::dvec3(atPoint.sample.weight)));
+      // The member reservoir is conditional on this span. Its total
+      // scattering mass times the camera integral is the span's weight.
+      // Within the selected span the density is proportional to exp(-sum*x),
+      // not uniform and not tied to the phase used to look up coefficients.
+      if (guide && guide->select(ss.rs, atPoint.mass * integral)) {
+        const double x = -log1p(-pcg_uniform(&ss.rs) * alpha) / sum;
+        guide->sample = atPoint.sample;
+        guide->sample.t = fminf(float(component.lo + (start + x)),
+            nextafterf(float(component.lo + end), float(component.lo + start)));
       }
       tau += opticalDepth;
       out.transmission = float(entryT * exp(-tau));
@@ -175,9 +213,8 @@ VISRTX_DEVICE AppearanceIntegral marchAppearance(ScreenSample &ss,
     if (!(step > 0.f && isfinite(step)))
       return;
     const bool physical = volumeEvent(*hit.volume) == VolumeEvent::Scatter;
-    const bool deposit = hit.volume->type == VolumeType::MDL
-        && !(skipRegistered
-            && registeredVolumeEmitter(ss.frameData->world, hit));
+    const bool deposit = detail::depositAppearanceEmission(
+        ss.frameData->world, hit, skipRegistered);
     vec3 normal(0.f);
     VolumeMarch march{out.opacity, inverseSamplingRate};
     march.albedo = emissionOnly ? nullptr
@@ -233,18 +270,26 @@ VISRTX_DEVICE AppearanceIntegral marchAppearance(ScreenSample &ss,
           if (!group.mixed)
             isolated(group.first.hit, true);
           else {
-            if (phase < 0.f) {
-              phase = reserved;
-              ss.rs = stream;
-            }
             component.lo = group.first.lo;
             component.hi = group.hi;
+            VolumeInterval member;
+            const int scattering = lighting ? component.scatterers(member) : 0;
+            // The first isolated draw already supplies the reserved phase.
+            // Never spend an extra draw on probing a neighbor.
+            if (phase < 0.f) {
+              phase = reserved;
+              if (scattering != 1)
+                ss.rs = stream;
+            }
+            if (scattering == 1)
+              detail::guideSoleScatterer(
+                  component, member, out, hdrVolume, guide);
             detail::marchMixedComponent<Capacity>(component,
                 needNormal,
                 hdrVolume,
                 emissionOnly,
                 out,
-                lighting ? &guide : nullptr);
+                scattering > 1 ? &guide : nullptr);
           }
           cursor = group.hi;
         }

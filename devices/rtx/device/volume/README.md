@@ -133,7 +133,8 @@ majorant equal to `extinction_scale` works even at saturation.
 Quality and interactive/default treat the default `vdf()` and unrecognized
 scattering graphs (including VDF mixes) as isotropic. This fallback preserves
 both the authored coefficients and emission. For `df::anisotropic_vdf`, they evaluate
-`directional_bias` at the quality collision or the interactive connection point,
+`directional_bias` at the Quality collision or the Interactive proposal point
+(the frozen member sample for a multi-scatterer mixture),
 using the same MDL state and field value as the coefficients. If the bias alone
 requires unavailable volume state (e.g. surface texture coordinates), evaluation
 also falls back to isotropic; this never relaxes validation of the coefficients
@@ -182,7 +183,7 @@ Three material-specific SBT roles each own the complete segment loop:
 uses it to score each occurrence on the prefix that survived the mixed
 surface/volume collision query; direct-light proposals also use it. It does
 not intersect the world or initialize a surface shader. `AppearanceSample`
-evaluates the coefficients at the preview's shared overlap-march position.
+evaluates the coefficients at one member's stratified camera-lattice position.
 
 Native volumes and MDL instantiate the same marching/tracking templates with their
 existing typed field samplers. TF1D keeps its macrocell opacity bounds; MDL uses
@@ -204,9 +205,12 @@ For MDL, Interactive/default march clipped world-length steps `h`, adding
 transformed ray direction determine the spacing. Source radiance itself gives no alpha coverage, first-hit depth, ID
 or normal; only extinction can do that. The field gradient supplies first-hit
 normals. Opacity-weighted scattering albedo remains a separate albedo AOV.
-Overlapping media are evaluated together at the finest active step. Their
-extinctions add; visible appearance and independent emission remain separate
-sources weighted by the same transmission.
+On appearance rays, each occurrence has its own lattice, anchored to its
+clipped support at its requested spacing in world-ray units. Between successive
+boundaries of these lattices, coefficients are frozen: extinctions add, and
+TF color, physical albedo and independent emission have separate integrals
+using the same transmission and actual span length. A sampled vacuum cannot
+force a neighbor to march more finely. A zero-extinction source is not vacuum.
 
 Interactive carries a separate transmittance on camera paths in volume scenes,
 reflections of volume emitters, and bounded connections to those emitters.
@@ -223,8 +227,7 @@ surfaces to ordinary lights retain their coverage and early-outs.
 
 For direct single scattering in isolated media, the callable proposes one
 point per clipped interval of length `L`, independent of the number of march
-steps. The mixed parts of each camera segment share one proposal drawn from
-the marched scattering contributions, including their combined attenuation. A streaming reservoir picks a jittered bin with mass
+steps. A streaming reservoir picks a jittered bin with mass
 `T_before * (1 - exp(-sigma_bin * bin_length))`. Within that bin, the
 guided proposal samples a truncated exponential. It mixes this proposal
 with 1/8 uniform sampling on the **whole** interval (uniform only if there
@@ -238,6 +241,16 @@ earlier intervals and the marched prefix up to the selected point. In a
 sparse medium, guiding can turn a vacuum sample (no visibility work) into
 an actual shadow query. Compare convergence at equal time as well as equal
 sample count.
+
+In a mixed component with one scattering member, keep that isolated proposal
+and multiply its weight by the other members’ transmission up to the point.
+If several scatter, select a span and member in proportion to camera-weighted
+scattering mass. Draw the position within the span from the truncated
+exponential for **total** extinction and use the selected member’s frozen
+albedo and phase. Mixed components of a camera segment share at most one
+light connection; disjoint isolated intervals retain their own proposals.
+The lighting sample does not select the emission deposit, coverage or AOVs.
+Shadow sampling and Quality free-flight tracking are separate algorithms.
 
 Ray generation picks either a registered volume emitter or an incident light
 (half probability each if both exist). For incident light, both renderers

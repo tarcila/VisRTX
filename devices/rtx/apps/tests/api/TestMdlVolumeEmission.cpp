@@ -104,10 +104,25 @@ void clippedOverlap(Scene &s, float tol, bool exactOpaque)
         tol);
   }
   if (exactOpaque) {
+    // Nine bindings force replay. Eight distinct occurrences of a vacuum
+    // emitter contribute their full source, all behind the same TF prefix.
+    const std::array<anari::Volume, 9> many{s.mdl, s.mdl, s.mdl, s.mdl,
+        s.tf, s.mdl, s.mdl, s.mdl, s.mdl};
+    anari::setParameterArray1D(s.d, s.world, "volume", many.data(), many.size());
+    anari::commitParameters(s.d, s.world);
+    check("replayed clear emitters behind shared extinction",
+        s.renderImage(),
+        {8 * J[0] * integral, 8 * J[1] * integral, 8 * J[2] * integral, 1.f},
+        tol);
+    const anari::Volume pair[] = {s.tf, s.mdl};
+    anari::setParameterArray1D(s.d, s.world, "volume", pair, 2);
+    anari::commitParameters(s.d, s.world);
     anari::setParameter(s.d, s.tf, "opacity", 1.f);
     anari::commitParameters(s.d, s.tf);
     check("opaque TF suppresses coincident emission in preview",
-        s.renderImage(), {0.f, 0.f, 0.f, 1.f}, .001f);
+        s.renderImage(),
+        {0.f, 0.f, 0.f, 1.f},
+        .001f);
   }
   anari::unsetParameter(s.d, s.world, "surface");
   anari::commitParameters(s.d, s.world);

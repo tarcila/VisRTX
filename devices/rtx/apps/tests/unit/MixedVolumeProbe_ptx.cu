@@ -41,7 +41,8 @@ struct AppearanceOutput
   float alpha{}, depth{};
   unsigned object{~0u}, instance{~0u};
   uint64_t state{}, increment{}, expectedState{};
-  float phase{};
+  float phase{}, connectionT{};
+  unsigned connections{};
   double totalTau{}, memberTau{};
 };
 struct SecondaryOutput
@@ -127,6 +128,7 @@ VISRTX_GLOBAL void __raygen__secondaryProbe()
 
 struct UnitLight
 {
+  AppearanceOutput &out;
   VISRTX_DEVICE bool enabled() const
   {
     return probeParams.unitLight;
@@ -134,6 +136,8 @@ struct UnitLight
   VISRTX_DEVICE vec3 operator()(
       ScreenSample &, const Ray &, const VolumeScatterSample &s) const
   {
+    ++out.connections;
+    out.connectionT = s.t;
     return s.weight;
   }
 };
@@ -170,8 +174,8 @@ VISRTX_GLOBAL void __raygen__appearanceProbe()
     out.color = colors.appearance;
   } else {
     const auto result = probeParams.tiny
-        ? marchAppearance<UnitLight, 1>(ss, ray, 1.f, true, UnitLight{})
-        : marchAppearance<UnitLight, 16>(ss, ray, 1.f, true, UnitLight{});
+        ? marchAppearance<UnitLight, 1>(ss, ray, 1.f, true, UnitLight{out})
+        : marchAppearance<UnitLight, 16>(ss, ray, 1.f, true, UnitLight{out});
     if (probeParams.prefix) {
       VolumeInterval list[1]; // exercise prefix reconstruction from replay
       detail::IntervalSource src{ss, ray, nullptr, 0};

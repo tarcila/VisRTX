@@ -1117,6 +1117,49 @@ void runMarchFixture(OptixDeviceContext ctx,
   scene({a, b, c, d});
   require(close(trace(4, 1).alpha, 1 - std::pow(.875f, 4)),
       "one phase across disjoint mixed components");
+  // Rotation puts the pencil ray on the dense side of the z step. The
+  // unit light records the actual connection (no stochastic shadow noise).
+  Medium cloud{1, 2, 0.f, .75f, 2, false, 4};
+  cloud.physical = cloud.rotate = true;
+  p.unitLight = true;
+  scene({cloud});
+  const auto alone = trace(2, 0);
+  require(alone.connections == 1 && alone.radiance.y > 0.f,
+      "isolated native proposal did not reach the unit light");
+  Medium absorber{1, 2, .5f, .25f, 3};
+  for (bool hole : {true, false}) {
+    absorber.field = hole ? 1 : 0;
+    scene({cloud, absorber});
+    const auto withTF = trace(2, 0);
+    const float otherT = hole ? 1.f : std::exp2(1.f - alone.connectionT);
+    require(withTF.connections == 1 && withTF.connectionT == alone.connectionT
+            && withTF.state == alone.state
+            && std::abs(withTF.radiance.y - alone.radiance.y * otherT) < 2.e-6f
+            && (hole ? withTF.alpha == alone.alpha
+                     : withTF.alpha > alone.alpha),
+        "sole scatterer lost its proposal, RNG or other-medium prefix");
+  }
+  auto cloud2 = cloud;
+  cloud2.key = 4;
+  scene({cloud, absorber, cloud2});
+  const auto triple = trace(2, 0);
+  p.tiny = true;
+  const auto replayTriple = trace(2, 0);
+  require(triple.connections == 1 && replayTriple.connections == 1
+          && triple.radiance == replayTriple.radiance
+          && triple.connectionT == replayTriple.connectionT
+          && triple.state == replayTriple.state,
+      "mixed scattering proposal or connection budget differs on replay");
+  p.tiny = false;
+  auto backCloud = cloud, backTF = absorber;
+  backCloud.lo = backTF.lo = 3;
+  backCloud.hi = backTF.hi = 4;
+  backCloud.key = 5;
+  backTF.key = 6;
+  scene({cloud, absorber, cloud2, backCloud, backTF});
+  require(trace(4, 0).connections == 1,
+      "mixed components did not share the segment's connection");
+  p.unitLight = false;
   for (unsigned count : {8u, 9u, 12u}) {
     std::vector<Medium> many(count, Medium{1, 2, .125f, .13f, 0});
     for (unsigned i = 0; i < count; ++i) {

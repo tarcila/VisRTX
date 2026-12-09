@@ -31,6 +31,14 @@ This change does not itself combine traces or change a renderer's estimator.
   prefix with a temporary bounds-only build; its handle is never published or
   traced. Without proxies the world bounds already give that extent.
 
+The appearance marcher uses clipped occurrence unions from this same TLAS.
+When several contribute, it merges their independent sampling boundaries
+and integrates their coefficients over the shared spans. If the inline list
+overflows, it replays the complete ordered occurrence queries rather than
+using the partial list, dropping placements or changing the sampling rule.
+This bounds per-ray storage, not the number of media. Replay can cost many
+more traces than the inline path.
+
 One TLAS does not imply one trace per ray or a guaranteed speedup: updates to
 either class now rebuild the same top level. Frame time, update time and storage
 are separate costs to measure.

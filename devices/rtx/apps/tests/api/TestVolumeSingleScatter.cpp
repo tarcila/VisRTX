@@ -264,6 +264,102 @@ int disjoint(anari::Device d)
   return failures;
 }
 
+// In a homogeneous backlit slab camera and light distances sum to one.
+// Irradiance 4*pi cancels isotropic phase, so the integrand is
+// sigma_s*exp(-tau).
+int overlappingSlab(anari::Device d)
+{
+  Scene s(d, "interactive", {32, 32}, "principled");
+  setup(s);
+  anari::setParameter(d, s.volume, "density", 5.5f); // field = .5
+  anari::commitParameters(d, s.volume);
+  anari::setParameter(d, s.renderer, "pixelSamples", 128);
+  anari::setParameter(d, s.renderer, "volumeSamplingRateShadows", .0125f);
+  auto l = anari::newObject<anari::Light>(d, "directional");
+  const ObjectOwner owner(d, l);
+  anari::setParameter(d, l, "direction", Vec3{0, 0, -1});
+  anari::setParameter(d, l, "irradiance", FOUR_PI);
+  light(s, l);
+
+  VolumeInstance tf(d);
+  tf.fieldBounds(SLAB, nullptr);
+  std::array<float, 33 * 33 * 9> sparse;
+  for (size_t i = 0; i < sparse.size(); ++i)
+    sparse[i] = std::abs(int(i % 33) - 16) <= 1 ? 0.f : 1.f;
+  anari::setParameterArray3D(d, tf.field, "data", sparse.data(), 33, 33, 9);
+  anari::commitParameters(d, tf.field);
+  const float ramp[] = {0.f, -std::expm1(-.5f)};
+  anari::setParameterArray1D(d, tf.volume, "opacity", ramp, 2);
+  anari::setParameter(d, tf.volume, "color", Vec3{});
+  anari::commitParameters(d, tf.volume);
+  anari::Instance slots[] = {s.instance, tf.instance};
+  auto bind = [&](unsigned n) {
+    anari::setParameterArray1D(d, s.world, "instance", slots, n);
+    anari::commitParameters(d, s.world);
+  };
+  int failures = 0;
+  for (float rate : {.1f, 1.f}) {
+    anari::setParameter(d, s.renderer, "volumeSamplingRate", rate);
+    anari::commitParameters(d, s.renderer);
+    bind(1);
+    const auto isolated = s.render();
+    bind(2);
+    const auto padded = s.render();
+    for (const auto *im : {&isolated, &padded}) {
+      failures += near("backlit single scatter",
+          meanChannel(*im, 0),
+          2.75 * std::exp(-2.75),
+          .002);
+      failures += near(
+          "backlit coverage", meanChannel(*im, 3), -std::expm1(-2.75), 2.e-5);
+    }
+  }
+  // One coarse cell makes uniform-vs-attenuated positions distinguishable.
+  anari::setParameter(d, s.renderer, "volumeSamplingRate", .03125f);
+  anari::commitParameters(d, s.renderer);
+  anari::setParameter(d, tf.volume, "opacity", ramp[1]);
+  anari::commitParameters(d, tf.volume);
+  auto mixed = s.render();
+  failures += near("single scatterer with absorber",
+      meanChannel(mixed, 0),
+      2.75 * std::exp(-3.25),
+      .002);
+  failures += near("absorber adds coverage",
+      meanChannel(mixed, 3),
+      -std::expm1(-3.25),
+      2.e-5);
+
+  VolumeInstance second(d, "principled");
+  second.fieldBounds(SLAB, nullptr);
+  anari::setParameter(d, second.volume, "density", 2.f);
+  anari::setParameter(d, second.volume, "scattering", Vec3{0, .75f, 0});
+  anari::setParameter(d, second.volume, "anisotropy", -.25f);
+  anari::commitParameters(d, second.volume);
+  anari::setParameter(d, s.volume, "scattering", Vec3{.5f, 0, 0});
+  anari::setParameter(d, s.volume, "anisotropy", .25f);
+  anari::commitParameters(d, s.volume);
+  anari::Instance three[] = {s.instance, second.instance, tf.instance};
+  for (int order = 0; order < 2; ++order) {
+    anari::setParameterArray1D(d, s.world, "instance", three, 3);
+    anari::commitParameters(d, s.world);
+    const auto image = s.render();
+    const double T = std::exp(-4.25);
+    // 4*pi*HG(g,1) = (1+g)/(1-g)^2. Never average the two phase biases.
+    failures += near("three media: forward red",
+        meanChannel(image, 0),
+        T * 2.75 * .5 * 1.25 / (.75 * .75),
+        .002);
+    failures += near("three media: backward green",
+        meanChannel(image, 1),
+        T * .75 * .75 / (1.25 * 1.25),
+        .0004);
+    failures +=
+        near("three media: coverage", meanChannel(image, 3), 1 - T, 2.e-5);
+    std::reverse(three, three + 3);
+  }
+  return failures;
+}
+
 int brightBacklight(anari::Device d, const char *mode)
 {
   Scene s(d, mode, {32, 32}, "principled");
@@ -506,6 +602,7 @@ int main()
   int failures = finiteLight(d);
   failures += meshLightEndpoint(d);
   failures += disjoint(d);
+  failures += overlappingSlab(d);
   failures += varyingDensity(d);
   failures += environment(d);
   for (const char *mode : {"default", "quality"}) {

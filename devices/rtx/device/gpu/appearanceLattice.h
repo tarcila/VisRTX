@@ -39,6 +39,13 @@ VISRTX_DEVICE vec4 evaluateAppearance(ScreenSample &ss,
       normal);
 }
 
+VISRTX_DEVICE bool depositAppearanceEmission(
+    const WorldGPUData &world, const VolumeHit &hit, bool skipRegistered)
+{
+  return hit.volume->type == VolumeType::MDL
+      && !(skipRegistered && registeredVolumeEmitter(world, hit));
+}
+
 struct AppearanceCell
 {
   double index{}, start{}, next{};
@@ -154,9 +161,7 @@ struct AppearanceComponent
           double(v.hi) - lo,
           step,
           phase,
-          hit.volume->type == VolumeType::MDL
-              && !(skipRegistered
-                  && registeredVolumeEmitter(src.ss.frameData->world, hit))};
+          depositAppearanceEmission(src.ss.frameData->world, hit, skipRegistered)};
       return visit(lattice);
     });
   }
@@ -229,6 +234,32 @@ struct AppearanceComponent
       }
     }
     return mixedPhaseGroup;
+  }
+
+  // Classify scattering independently of extinction/alpha and source. An
+  // absorbing physical member still attenuates another member's proposal.
+  // Stop at two: this selects a proposal, never a limit on integration.
+  VISRTX_DEVICE int scatterers(VolumeInterval &first) const
+  {
+    int count = 0;
+    forEachLattice([&](AppearanceLattice &v) {
+      if (volumeEvent(*v.run.hit.volume) != VolumeEvent::Scatter)
+        return true;
+      // Keep the camera's emission validation: an invalid MDL source can
+      // invalidate otherwise positive coefficients at the same position.
+      for (double x = v.lo; x < v.hi; x = v.cell.next) {
+        v.seek(src.ss, x);
+        if (v.cell.sample.w > 0.f
+            && glm::any(glm::greaterThan(vec3(v.cell.sample), vec3(0.f)))) {
+          if (++count == 2)
+            return false;
+          first = v.run;
+          break;
+        }
+      }
+      return true;
+    });
+    return count;
   }
 
   // Prefix of the frozen *mixed* model at world ray t, including a
