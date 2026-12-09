@@ -502,6 +502,7 @@ struct MaterialGPUData
     uint32_t numSceneData;
     const char *argBlock;
     const char *volumeArgBlock;
+    uint32_t implementationIndex;
     uint32_t numSamplers;
     // Should be sized according to MDL's execution context
     // configuration. See MDLCompiler.cpp.
@@ -1043,6 +1044,7 @@ struct FogGPUData
 
 struct RendererGPUData
 {
+  uint32_t mdlVolumeCallableBaseIndex;
   RendererParametersGPUData params;
   FogGPUData fog;
   BackgroundMode backgroundMode;
