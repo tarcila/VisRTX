@@ -1,5 +1,6 @@
 // Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -37,7 +38,7 @@ void checkSparsePrograms()
     require(g.kind == OPTIX_PROGRAM_GROUP_KIND_CALLABLES && g.callables.moduleDC
             && g.callables.entryFunctionNameDC,
         "invalid callable descriptor in OptiX submission");
-  require(records.size() == 3 * 9 + 3 * 4);
+  require(records.size() == 3 * 9 + 3 * 5);
   auto checkBlock = [&](size_t begin, size_t end, OptixModule expected) {
     for (size_t i = begin; i < end; ++i)
       require(groups.at(records[i]).callables.moduleDC == expected,
@@ -45,12 +46,14 @@ void checkSparsePrograms()
   };
   checkBlock(0, 9, matte); // released surface
   checkBlock(9, 27, s); // two live surfaces
-  checkBlock(27, 35, matte); // released and inactive volumes
-  checkBlock(35, 39, v); // activated volume
+  checkBlock(27, 37, matte); // released and inactive volumes
+  checkBlock(37, 42, v); // activated volume
   require(!std::strcmp(groups.at(records[18]).callables.entryFunctionNameDC,
       "__direct_callable__init"));
-  require(!std::strcmp(groups.at(records[38]).callables.entryFunctionNameDC,
+  require(!std::strcmp(groups.at(records[40]).callables.entryFunctionNameDC,
       "__direct_callable__volumePointEmission"));
+  require(!std::strcmp(groups.at(records[41]).callables.entryFunctionNameDC,
+      "__direct_callable__volumeAppearanceSample"));
 }
 int main()
 {
@@ -59,19 +62,24 @@ int main()
     const uint32_t fixed = uint32_t(SbtCallableEntryPoints::Last);
     const uint32_t surface = uint32_t(SurfaceShaderEntryPoints::Count);
     const uint32_t volume = uint32_t(VolumeShaderEntryPoints::Count);
+    using VolumeEntry = VolumeShaderEntryPoints;
+    constexpr std::array volumeEntries{VolumeEntry::SampleDistance,
+        VolumeEntry::RatioTrackTransmittance,
+        VolumeEntry::RayMarchVolume,
+        VolumeEntry::PointEmission,
+        VolumeEntry::AppearanceSample};
+    require(volume == volumeEntries.size());
     for (uint32_t n : {0u, 1u, 3u}) {
       const auto base = mdlVolumeCallableBase(n);
       require(base == fixed + n * surface);
       for (uint32_t slot = 0; slot < n; ++slot) {
         const auto s =
             mdlSurfaceCallableIndex(slot, SurfaceShaderEntryPoints::Initialize);
-        const auto v = mdlVolumeCallableIndex(
-            base, slot, VolumeShaderEntryPoints::SampleDistance);
         require(s == fixed + slot * surface && s + surface <= base);
-        require(v == base + slot * volume);
-        require(mdlVolumeCallableIndex(
-                    base, slot, VolumeShaderEntryPoints::PointEmission)
-            == v + volume - 1);
+        for (uint32_t offset = 0; offset < volume; ++offset) {
+          require(mdlVolumeCallableIndex(base, slot, volumeEntries[offset])
+              == base + slot * volume + offset);
+        }
       }
       require(mdlVolumeCallableBase(n + 1) == base + surface);
     }
