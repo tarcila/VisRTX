@@ -153,7 +153,8 @@ struct MDL : public Material
   std::vector<SamplerDesc> m_volumeSamplers;
 
   libmdl::Uuid m_uuid{};
-  mdl::MaterialRegistry::ImplementationIndex m_implementationIndex{};
+  mdl::MaterialRegistry::ImplementationIndex m_implementationIndex{
+      mdl::MaterialRegistry::INVALID_IMPLEMENTATION_INDEX};
   std::optional<libmdl::ArgumentBlockInstance> m_argumentBlockInstance;
 
   // Prefetched compile started in commitParameters. Consumed by syncSource when
