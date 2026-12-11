@@ -193,6 +193,7 @@ struct AttributeData
   ANARIDataType type;
   int numChannels;
   const void *data;
+  size_t size;
 };
 
 using AttributeDataSet = AttributeData[5]; // attribute0-3 + color

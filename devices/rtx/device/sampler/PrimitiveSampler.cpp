@@ -47,6 +47,7 @@ void PrimitiveSampler::finalize()
 {
   m_ap.numChannels = 0;
   m_ap.data = nullptr;
+  m_ap.size = 0;
 
   if (!m_data) {
     reportMessage(ANARI_SEVERITY_WARNING,
@@ -63,6 +64,7 @@ void PrimitiveSampler::finalize()
     m_ap.type = type;
     m_ap.numChannels = numANARIChannels(type);
     m_ap.data = m_data->dataGPU();
+    m_ap.size = m_data->size();
   }
 
   upload();

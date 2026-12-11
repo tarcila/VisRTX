@@ -119,7 +119,7 @@ VISRTX_DEVICE vec4 getAttributeValue_f32(
 VISRTX_DEVICE vec4 getAttributeValue(
     const AttributeData &attr, uint32_t offset, const vec4 &uniformFallback)
 {
-  if (attr.data == nullptr || offset == 0xFFFFFFFF)
+  if (attr.data == nullptr || offset == 0xFFFFFFFF || offset >= attr.size)
     return uniformFallback;
 
   if (isFloat32(attr.type))
@@ -161,6 +161,12 @@ VISRTX_DEVICE uvec4 decodeQuadAttributeIndices(
   auto i0 = ggd.quad.indices[primID + 0];
   auto i1 = ggd.quad.indices[primID + 1];
   return uvec4(i0.x, i0.y, i0.z, i1.x); // 0, 1, 3, 2
+}
+
+VISRTX_DEVICE vec2 quadAttributeUV(const SurfaceHit &hit)
+{
+  const vec2 uv(hit.uvw.y, hit.uvw.z);
+  return hit.primID & 0x1 ? uv : 1.f - uv;
 }
 
 VISRTX_DEVICE uvec2 decodeCylinderAttributeIndices(
@@ -304,16 +310,14 @@ VISRTX_DEVICE vec4 readAttributeValue(
     case GeometryType::QUAD: {
       const uvec4 idx =
           decodeQuadAttributeIndices(ggd, attributeID, hit.primID);
-      const vec3 b = hit.uvw;
+      const vec2 uv = quadAttributeUV(hit);
       const auto v0 = getAttributeValue(ap, idx.x, uf);
       const auto v1 = getAttributeValue(ap, idx.y, uf);
       const auto v2 = getAttributeValue(ap, idx.w, uf);
       const auto v3 = getAttributeValue(ap, idx.z, uf);
-      const float u = hit.primID & 0x1 ? b.y : 1.f - b.y;
-      const float v = hit.primID & 0x1 ? b.z : 1.f - b.z;
-      const auto l0 = v1 + (v0 - v1) * u;
-      const auto l1 = v2 + (v3 - v2) * u;
-      return l1 + (l0 - l1) * v;
+      const auto l0 = v1 + (v0 - v1) * uv.x;
+      const auto l1 = v2 + (v3 - v2) * uv.x;
+      return l1 + (l0 - l1) * uv.y;
     }
     case GeometryType::CYLINDER: {
       const uvec2 idx = decodeCylinderAttributeIndices(ggd, attributeID, hit);

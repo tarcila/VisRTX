@@ -49,7 +49,6 @@
 #include <set>
 
 #ifdef USE_MDL
-#include "geometry/ComputeTangent.h"
 #include "material/MDL.h"
 #endif // defined(USE_MDL)
 
@@ -520,6 +519,7 @@ void World::buildInstanceSurfaceGPUData()
       if (array.ptr) {
         ad.type = array->elementType();
         ad.data = array->dataGPU();
+        ad.size = array->size();
         ad.numChannels = numANARIChannels(array->elementType());
       }
       return ad;

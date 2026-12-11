@@ -63,6 +63,7 @@ static void populateAttributeData(
   attr.type = ANARI_UNKNOWN;
   attr.numChannels = 0;
   attr.data = nullptr;
+  attr.size = 0;
 
   if (!array)
     return;
@@ -75,6 +76,7 @@ static void populateAttributeData(
   attr.type = type;
   attr.numChannels = numANARIChannels(attr.type);
   attr.data = array->dataGPU();
+  attr.size = array->size();
 }
 
 // Geometry definitions ///////////////////////////////////////////////////////

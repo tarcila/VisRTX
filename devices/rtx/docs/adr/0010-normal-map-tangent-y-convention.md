@@ -1,26 +1,29 @@
-# Generated normal-map tangent frames put +Y along +dP/dv
+# Fallback normal-map tangent frames follow the sampled UV chart
 
-The ANARI spec says the `normal` and `clearcoatNormal` samplers return
-tangent-space normals but never fixes which way tangent-space +Y (the
-bitangent) points. Where VisRTX generates tangents
-(`geometry/ComputeTangent.cu`), the bitangent follows +dP/dv, toward increasing
-texture coordinate v, the same as halcyon (anari-halcyon `MeshTangents.cpp`). We chose to
-match halcyon so the two ANARI devices agree on meshes without authored
-tangents. Authored tangents are unchanged: B = w · cross(N, T), with w taken as
-given.
+ANARI specifies that `normal` and `clearcoatNormal` samplers return tangent-space
+normals, but does not specify the direction of tangent-space +Y. On RTX triangle
+and quad hits without authored tangents, VisRTX approximates the frame from
+local surface and texture-coordinate derivatives, with T following +dP/du
+and B oriented toward +dP/dv. Native PBR image2D normal samplers use their own
+input attribute and linear input transform. Each MDL texture space follows its
+corresponding raw attribute; these frames do not account for arbitrary texture
+coordinate remapping inside MDL graphs. Missing or degenerate charts fall back
+to an orthonormal basis. Authored tangents remain authoritative, with the supplied
+handedness in B = w · cross(N, T).
 
 ## Considered Options
 
-- **+Y = −dP/dv (up the image, glTF's "+Y is up")**, which VisRTX's generator
-  used before by negating the v deltas. Rejected so that VisRTX agrees with
-  halcyon.
+- **Generate and store smooth tangents ahead of time.** This used to give
+  VisRTX a frame for attribute0, but needed mesh-wide preprocessing and storage,
+  even without a normal map. It also could not follow other UV charts.
+- **Use only a normal-based frame.** This avoids preprocessing but disregards
+  rotated or mirrored texture coordinates even when valid UVs are present.
 
 ## Consequences
 
-- With v = 0 at image row 0 (the top of the picture), +dP/dv points down the
-  image. A glTF/OpenGL-style normal map on a mesh without authored tangents
-  therefore renders with its green channel inverted. Producers that want glTF's
-  orientation must author tangents.
-- Generated frames and the MikkTSpace tangents Vela authors for glTF
-  (`flipTexCoordY`) have opposite bitangents. A mesh can look different
-  depending on whether its tangents were authored.
+- Without authored tangents, the local approximation is not MikkTSpace and
+  does not smooth frames across faces. Assets baked with a specific tangent
+  convention, including glTF assets, should supply matching authored tangents.
+- With v = 0 at image row 0, +dP/dv points down the image. A normal map authored
+  with the opposite +Y convention needs matching authored tangents or a green
+  channel flip when using the fallback.
