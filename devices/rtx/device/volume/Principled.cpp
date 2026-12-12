@@ -20,6 +20,7 @@ void Principled::commitParameters()
   m_density = getParam<float>("density", 1.f);
   m_anisotropy = getParam<float>("anisotropy", 0.f);
   m_scattering = getParam<vec3>("scattering", vec3(1.f));
+  m_emission = getParam<vec3>("emission", vec3(0.f));
 }
 
 const char *Principled::validate()
@@ -33,6 +34,10 @@ const char *Principled::validate()
       || !glm::all(glm::greaterThanEqual(m_scattering, vec3(0.f)))
       || !glm::all(glm::lessThanEqual(m_scattering, vec3(1.f))))
     return "scattering must be a constant RGB value in [0,1]";
+  if ((hasParam("emission") && !hasParam("emission", ANARI_FLOAT32_VEC3))
+      || !glm::all(glm::greaterThanEqual(m_emission, vec3(0.f)))
+      || glm::any(glm::isinf(m_emission)))
+    return "emission must be a finite nonnegative RGB value";
   // A failed field bake may not have published a usable domain or sampler.
   bool local = false;
   float maximum = 0.f;
@@ -79,7 +84,7 @@ VolumeGPUData Principled::gpuData() const
   data.bounds = m_densityField->bounds();
   data.stepSize = m_densityField->stepSize();
   data.data.principled = {
-      m_scattering, m_density, m_globalDensityMax, m_anisotropy};
+      m_scattering, m_density, m_globalDensityMax, m_anisotropy, m_emission};
   return data;
 }
 

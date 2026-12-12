@@ -21,6 +21,7 @@ struct Principled : public Volume
 
   helium::ChangeObserverPtr<SpatialField> m_densityField;
   vec3 m_scattering{1.f};
+  vec3 m_emission{0.f};
   float m_density{1.f};
   float m_globalDensityMax{-1.f};
   float m_anisotropy{0.f};

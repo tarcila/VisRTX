@@ -680,12 +680,19 @@ struct VolumeGPUData
       // Negative: use per-cell field bounds. Otherwise this bounds all cells.
       float globalDensityMax;
       float anisotropy;
+      vec3 emission;
     } principled;
   } data;
   float stepSize;
   box3 bounds;
   uint32_t id;
 };
+
+VISRTX_HOST_DEVICE bool hasPrincipledEmission(const VolumeGPUData &v)
+{
+  return v.type == VolumeType::PRINCIPLED
+      && glm::any(glm::greaterThan(v.data.principled.emission, vec3(0.f)));
+}
 
 enum class VolumeEvent { None, Appearance, Scatter };
 

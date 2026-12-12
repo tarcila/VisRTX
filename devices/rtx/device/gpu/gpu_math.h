@@ -183,6 +183,13 @@ struct VolumeScatterSample
   vec3 weight{0.f};
 };
 
+struct VolumeSegmentSample
+{
+  vec3 emission{0.f}; // Integrated up to the collision or interval exit.
+  vec3 albedo{0.f};
+  bool didScatter{false};
+};
+
 // Per-segment field callable inputs/outputs. Only a camera radiance pass
 // requests a position proposal; shadow marches cannot create connections.
 struct VolumeMarch
@@ -195,6 +202,7 @@ struct VolumeMarch
   // In/out throughput on HDR volume-source paths. Coverage can round to one
   // while a bright source still contributes appreciable radiance.
   float *transmittance{nullptr};
+  vec3 *emission{nullptr}; // Additive radiance only; null on shadow paths.
 };
 
 struct VolumeHit

@@ -110,8 +110,7 @@ VISRTX_CALLABLE vec3 __direct_callable__sampleNormalCustom(
 
 VISRTX_CALLABLE float __direct_callable__sampleDistanceCustom(ScreenSample *ss,
     const VolumeHit *hit,
-    vec3 *albedo,
-    bool *didScatter,
+    VolumeSegmentSample *segment,
     vec3 *normal)
 {
   const auto &field =
@@ -123,8 +122,7 @@ VISRTX_CALLABLE float __direct_callable__sampleDistanceCustom(ScreenSample *ss,
       *hit,
       samplerState,
       field,
-      *albedo,
-      *didScatter,
+      *segment,
       normal);
 }
 

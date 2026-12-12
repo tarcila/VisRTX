@@ -43,8 +43,7 @@ using namespace visrtx;
 VISRTX_CALLABLE float __direct_callable__sampleDistanceStructuredRegular(
     ScreenSample *ss,
     const VolumeHit *hit,
-    vec3 *albedo,
-    bool *didScatter,
+    VolumeSegmentSample *segment,
     vec3 *normal)
 {
   const auto &field =
@@ -56,8 +55,7 @@ VISRTX_CALLABLE float __direct_callable__sampleDistanceStructuredRegular(
       *hit,
       samplerState,
       field,
-      *albedo,
-      *didScatter,
+      *segment,
       normal);
 }
 

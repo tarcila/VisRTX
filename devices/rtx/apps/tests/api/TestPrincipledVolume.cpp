@@ -5,15 +5,15 @@
 #include <nanovdb/tools/CreatePrimitives.h>
 #include <limits>
 #include <string>
+#include "ReceiverTestSupport.h"
 #include "VolumeIntervalTestScene.h"
 
 namespace {
 using namespace visrtx::volumetest;
 
-int check(Scene &s, const char *label, Vec4 expected)
+int check(const Image &image, const char *label, Vec4 expected)
 {
   Vec4 mean{};
-  auto image = s.render();
   for (auto p : image.color)
     for (int i = 0; i < 4; ++i)
       mean[i] += p[i] / image.color.size();
@@ -30,18 +30,26 @@ int check(Scene &s, const char *label, Vec4 expected)
   return !ok;
 }
 
+int check(Scene &s, const char *label, Vec4 expected)
+{
+  return check(s.render(), label, expected);
+}
+
 int testDiscovery(anari::Device d)
 {
   const auto *params = static_cast<const ANARIParameter *>(anariGetObjectInfo(
       d, ANARI_VOLUME, "principled", "parameter", ANARI_PARAMETER_LIST));
   bool hasLegacyName = false;
   bool hasDensityField = false;
+  bool hasEmission = false;
   for (auto *p = params; p && p->name; ++p) {
     const std::string name(p->name);
     if (name == "value" || name == "densityScale" || name == "albedo")
       hasLegacyName = true;
     if (name == "density.field" && p->type == ANARI_SPATIAL_FIELD)
       hasDensityField = true;
+    if (name == "emission" && p->type == ANARI_FLOAT32_VEC3)
+      hasEmission = true;
   }
   const auto *scale = static_cast<const float *>(anariGetParameterInfo(d,
       ANARI_VOLUME,
@@ -64,7 +72,15 @@ int testDiscovery(anari::Device d)
       ANARI_FLOAT32,
       "default",
       ANARI_FLOAT32));
-  const bool ok = g && *g == 0.f
+  const auto *emission = static_cast<const float *>(anariGetParameterInfo(d,
+      ANARI_VOLUME,
+      "principled",
+      "emission",
+      ANARI_FLOAT32_VEC3,
+      "default",
+      ANARI_FLOAT32_VEC3));
+  const bool ok = hasEmission && emission && emission[0] == 0.f
+      && emission[1] == 0.f && emission[2] == 0.f && g && *g == 0.f
       && visrtx::getObjectExtensions(d, ANARI_DEVICE, nullptr)
              .VISRTX_VOLUME_PRINCIPLED
       && visrtx::getObjectExtensions(d, ANARI_VOLUME, "principled")
@@ -73,8 +89,8 @@ int testDiscovery(anari::Device d)
               .VISRTX_VOLUME_PRINCIPLED
       && visrtxListHasExtension(
           anariGetObjectSubtypes(d, ANARI_VOLUME), "principled")
-      && !hasLegacyName && hasDensityField && scale && *scale == 1.f && albedo && albedo[0] == 1.f
-      && albedo[1] == 1.f && albedo[2] == 1.f;
+      && !hasLegacyName && hasDensityField && scale && *scale == 1.f && albedo
+      && albedo[0] == 1.f && albedo[1] == 1.f && albedo[2] == 1.f;
   printf("principled discovery: %s\n", ok ? "ok" : "FAILED");
   return !ok;
 }
@@ -240,6 +256,128 @@ int testTransport(anari::Device d)
   return failures;
 }
 
+int testEmission(anari::Device d, const char *renderer)
+{
+  printf("%s principled emission:\n", renderer);
+  Scene s(d, renderer, {64, 64}, "principled");
+  anari::setParameter(d, s.renderer, "maxRayDepth", 1);
+  anari::setParameter(d, s.renderer, "pixelSamples", 16);
+  anari::setParameter(d, s.renderer, "ambientRadiance", 0.f);
+  anari::commitParameters(d, s.renderer);
+  anari::setParameter(d, s.camera, "far", 7.f);
+  anari::commitParameters(d, s.camera);
+  constexpr Vec3 source{.5f, .25f, 0};
+  anari::setParameter(d, s.volume, "emission", source);
+  anari::setParameter(d, s.volume, "scattering", Vec3{});
+  anari::setParameter(d, s.volume, "density", 0.f);
+  anari::commitParameters(d, s.volume);
+  const auto vacuum = s.render();
+  int failures = check(vacuum, "emitting vacuum", {2, 1, 0, 0});
+  for (size_t i = 0; i < vacuum.color.size(); ++i)
+    failures += vacuum.depth[i] != 7.f || vacuum.object[i] != ~0u
+        || vacuum.instance[i] != ~0u || vacuum.primitive[i] != ~0u;
+
+  // sigma_t = .5; integrating j exp(-sigma_t x) over four world units.
+  anari::setParameter(d, s.volume, "density", 1.f);
+  anari::commitParameters(d, s.volume);
+  failures += check(s, "absorbing emitter", {.864665f, .432332f, 0, .864665f});
+  // At z=2 this mean free path is smaller than one ULP of absolute
+  // depth. Subtracting the rounded hit depth would lose the source.
+  anari::setParameter(d, s.volume, "density", 0x1p29f);
+  anari::setParameter(d, s.volume, "emission", Vec3{0x1p28f, 0, 0});
+  anari::commitParameters(d, s.volume);
+  failures += check(s, "sub-ulp flight from an HDR source", {1, 0, 0, 1});
+
+  anari::setParameter(d, s.volume, "density", 1.f);
+  for (const float invalid : {-1.f, std::numeric_limits<float>::quiet_NaN()}) {
+    anari::setParameter(d, s.volume, "emission", Vec3{.5f, invalid, 0});
+    anari::commitParameters(d, s.volume);
+    failures += check(s, "invalid source removes even extinction", {});
+  }
+
+  // Blue has no source: compare its transmitted background and all hit
+  // channels on paired paths, independently of the limiting source integral.
+  anari::setParameter(d, s.renderer, "background", Vec4{0, 0, 1, 1});
+  anari::commitParameters(d, s.renderer);
+  anari::setParameter(d, s.volume, "density", 1e-8f);
+  anari::setParameter(d, s.volume, "emission", source);
+  anari::commitParameters(d, s.volume);
+  const auto on = s.render();
+  failures += check(on, "near-vacuum source", {2, 1, 1, 1});
+  anari::unsetParameter(d, s.volume, "emission");
+  anari::commitParameters(d, s.volume);
+  const auto off = s.render();
+  failures += check(off, "unset restores black source", {0, 0, 1, 1});
+  failures += !sameAuxiliary(on, off, "near-vacuum emission");
+  for (size_t i = 0; i < on.color.size(); ++i)
+    failures += on.color[i][2] != off.color[i][2];
+
+  // ROI [3,5] becomes [4.5,7.5], clipped at camera far = 7.
+  s.fieldBounds(FULL, &CROP);
+  constexpr Mat4 xfm{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1.5f, 0, 0, 0, 0, 1};
+  anariSetParameter(d, s.instance, "transform", ANARI_FLOAT32_MAT4, xfm.data());
+  anari::commitParameters(d, s.instance);
+  anari::setParameter(d, s.volume, "emission", source);
+  anari::setParameter(d, s.volume, "density", 0.f);
+  anari::commitParameters(d, s.volume);
+  failures += check(s, "clipped world length", {1.25f, .625f, 1, 1});
+  // A missing probe contributes no extinction, but the field still defines
+  // the source domain. Reuse the same clipped support and world transform.
+  auto data = anari::newArray3D(d, ANARI_FLOAT32, 33, 33, 33);
+  const ObjectOwner dataOwner(d, data);
+  {
+    const ArrayMapping<float> map(d, data);
+    std::fill_n(
+        map.data(), 33 * 33 * 33, std::numeric_limits<float>::quiet_NaN());
+  }
+  anari::setParameter(d, s.field, "data", data);
+  anari::commitParameters(d, s.field);
+  anari::setParameter(d, s.volume, "density", 1.f);
+  anari::commitParameters(d, s.volume);
+  failures += check(s, "missing density still emits", {1.25f, .625f, 1, 1});
+  return failures;
+}
+
+int testEmissionShadow(anari::Device d, const char *renderer)
+{
+  Scene s(d, renderer, {16, 16}, "principled");
+  // Look straight down at the floor. Only the segment from the floor to
+  // the point light (not the camera ray) crosses the slab at z=[2,6].
+  auto floor = visrtx::test::receiverFloor(d);
+  auto light = anari::newObject<anari::Light>(d, "point");
+  const ObjectOwner receiverOwner(d, floor), lightOwner(d, light);
+  anari::setParameter(d, light, "position", Vec3{0, 2, 8});
+  anari::setParameter(d, light, "intensity", 1000.f);
+  anari::commitParameters(d, light);
+  anari::setParameterArray1D(d, s.world, "surface", &floor, 1);
+  anari::setParameterArray1D(d, s.world, "light", &light, 1);
+  anari::commitParameters(d, s.world);
+  anari::setParameter(d, s.camera, "position", Vec3{0, 1, 0});
+  anari::setParameter(d, s.camera, "direction", Vec3{0, -1, 0});
+  anari::setParameter(d, s.camera, "up", Vec3{0, 0, 1});
+  anari::commitParameters(d, s.camera);
+  anari::setParameter(d, s.renderer, "ambientRadiance", 0.f);
+  anari::setParameter(d, s.renderer, "maxRayDepth", 1);
+  anari::setParameter(d, s.renderer, "pixelSamples", 64);
+  anari::commitParameters(d, s.renderer);
+  const auto off = s.render();
+  anari::setParameter(d, s.volume, "emission", Vec3{.5f, .25f, 0});
+  anari::commitParameters(d, s.volume);
+  const auto on = s.render();
+  anari::setParameter(d, s.volume, "visible", false);
+  anari::commitParameters(d, s.volume);
+  const auto clear = s.render();
+  double shadow = 0., open = 0.;
+  for (size_t i = 0; i < off.color.size(); ++i) {
+    shadow += off.color[i][0];
+    open += clear.color[i][0];
+  }
+  const bool ok = shadow > 0 && open > 2 * shadow && on.color == off.color;
+  printf(
+      "%s finite shadow ignores source: %s\n", renderer, ok ? "ok" : "FAILED");
+  return !ok;
+}
+
 void bias(Scene &s, float g)
 {
   anari::setParameter(s.d, s.volume, "anisotropy", g);
@@ -335,6 +473,10 @@ int main()
   auto d = makeVisRTXDevice(visrtx::fogtest::exitOnErrorStatus);
   const visrtx::fogtest::ObjectOwner deviceOwner(d, d);
   int failures = testDiscovery(d);
+  for (const char *renderer : {"quality", "interactive"}) {
+    failures += testEmission(d, renderer);
+    failures += testEmissionShadow(d, renderer);
+  }
   failures += testTransport(d);
   failures += testDirectPhase(d, "quality");
   failures += testContinuation(d);

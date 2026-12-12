@@ -68,18 +68,15 @@ VISRTX_DEVICE const SpatialFieldGPUData &getSpatialFieldData(
 
 VISRTX_DEVICE float sampleDistanceVolume(ScreenSample &ss,
     const VolumeHit &hit,
-    vec3 &albedo,
-    bool &didScatter,
+    VolumeSegmentSample &segment,
     vec3 *normal = nullptr)
 {
-  const auto &field =
-      getSpatialFieldData(*ss.frameData, hit.volume->field);
+  const auto &field = getSpatialFieldData(*ss.frameData, hit.volume->field);
   return optixDirectCall<float>(uint32_t(field.samplerCallableIndex)
           + uint32_t(SpatialFieldSamplerEntryPoints::SampleDistance),
       &ss,
       &hit,
-      &albedo,
-      &didScatter,
+      &segment,
       normal);
 }
 
@@ -160,6 +157,8 @@ VISRTX_DEVICE float rayMarchAllVolumes(ScreenSample &ss,
     march.transmittance = transmittance;
     VolumeScatterSample sample;
     if constexpr (!std::is_same_v<Scatter, std::nullptr_t>) {
+      if (hasPrincipledEmission(*hit.volume))
+        march.emission = &colors.radiance;
       if (physical && shadeScatter.enabled())
         march.scatter = &sample;
     }
@@ -201,6 +200,7 @@ struct VolumeDistanceSample
 {
   VolumeEvent event{VolumeEvent::None};
   float anisotropy{0.f};
+  vec3 emission{0.f}; // Sum over all visited intervals.
   vec3 albedo{0.f}; // Appearance color or scattering albedo at the event.
   float depth;
   vec3 normal{0.f};
@@ -222,13 +222,12 @@ VISRTX_DEVICE VolumeDistanceSample sampleDistanceAllVolumes(
     if (!hit.foundHit)
       break;
     hit.localRay.t.upper = glm::min(ray.t.upper, hit.localRay.t.upper);
-    bool didScatter = false;
-    const float depth = sampleDistanceVolume(ss,
-        hit,
-        sample.albedo,
-        didScatter,
-        needNormal ? &sample.normal : nullptr);
-    if (didScatter) {
+    VolumeSegmentSample segment;
+    const float depth = sampleDistanceVolume(
+        ss, hit, segment, needNormal ? &sample.normal : nullptr);
+    sample.emission += segment.emission;
+    if (segment.didScatter) {
+      sample.albedo = segment.albedo;
       sample.depth = depth;
       sample.event = volumeEvent(*hit.volume);
       if (hit.volume->type == VolumeType::PRINCIPLED)

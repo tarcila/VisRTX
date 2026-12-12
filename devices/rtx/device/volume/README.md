@@ -29,6 +29,15 @@ This applies after field interpolation; it does not replace nonfinite voxels
 with zeros before filtering. Field ROI, instance transforms and volume
 visibility apply as usual. Only non-overlapping volumes are supported.
 
+`emission` is a constant finite nonnegative linear RGB source per unit world
+distance (`ANARI_FLOAT32_VEC3`, default black). It fills the clipped field
+domain, including vacuum: neither density nor scattering scales the source.
+Quality adds emission times the distance traveled before collision or exit.
+Interactive approximates varying extinction as constant within each march
+step, integrating the source against the remaining camera transmission.
+Emission alone adds no coverage, first hit, scattering albedo or shadow
+extinction. The volume is not sampled as a direct light.
+
 Quality samples real collisions and uses the same Henyey–Greenstein phase
 function for direct lighting and continuation. Set the scalar float
 `anisotropy` to favor forward (positive) or backward (negative) scattering.

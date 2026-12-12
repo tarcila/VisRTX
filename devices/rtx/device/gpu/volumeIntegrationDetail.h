@@ -383,7 +383,8 @@ VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
     vec3 &albedo,
     bool &didScatter,
     vec3 *normal,
-    Medium &medium)
+    Medium &medium,
+    float *flightLength = nullptr)
 {
   albedo = vec3(0.f);
   didScatter = false;
@@ -391,6 +392,15 @@ VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
     *normal = vec3(0.f);
 
   float scatterT = hit.localRay.t.upper;
+  // A miss scores the whole interval. For a collision, keep the cell-local
+  // flight before adding it to a potentially much larger absolute depth.
+  if (flightLength)
+    *flightLength = fmaxf(0.f, scatterT - hit.localRay.t.lower);
+  auto stopSegment = [&]() {
+    if (flightLength)
+      *flightLength = 0.f;
+    return scatterT;
+  };
   vec3 scatterPos(0.f);
   const Ray objRay = hit.localRay;
   if (!(objRay.t.lower < objRay.t.upper))
@@ -425,7 +435,7 @@ VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
       while (true) {
         const auto step = walk.advance(residualCutoff, invSigmaResidual, ss.rs);
         if (step == ResidualFlight::Invalid)
-          return scatterT;
+          return stopSegment();
         if (step == ResidualFlight::Exit)
           break;
 
@@ -437,7 +447,7 @@ VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
 
         typename Medium::Sample co;
         if (!medium.classify(p, s, co))
-          return scatterT;
+          return stopSegment();
         const float σ_t_p = co.extinction;
         // σ_t_p ≥ σ_min by construction; residual at p is σ_t_p - σ_min.
         const float σ_r_p = fmaxf(0.f, σ_t_p - σ_min);
@@ -446,6 +456,8 @@ VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
           didScatter = true;
           scatterPos = p;
           scatterT = trav.tEntry + t;
+          if (flightLength)
+            *flightLength = (trav.tEntry - objRay.t.lower) + t;
           break;
         }
       }
@@ -460,11 +472,13 @@ VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
       if (!glm::isnan(s)) {
         typename Medium::Sample co;
         if (!medium.classify(p, s, co))
-          return scatterT;
+          return stopSegment();
         albedo = co.albedo;
         didScatter = true;
         scatterPos = p;
         scatterT = trav.tEntry + t_control;
+        if (flightLength)
+          *flightLength = (trav.tEntry - objRay.t.lower) + t_control;
       }
     }
 
@@ -679,6 +693,7 @@ VISRTX_DEVICE float latticeRayMarchVolume(ScreenSample &ss,
       Medium::event == VolumeEvent::Scatter ? march.scatter : nullptr;
   float &opacity = march.opacity;
   const float entryOpacity = opacity;
+  const bool emitting = Medium::event == VolumeEvent::Scatter && march.emission;
   ScatterPositionGuide guide{scatter ? length * pcg_uniform(&ss.rs) : 0.f};
   const float entryT =
       march.transmittance ? *march.transmittance : 1.f - opacity;
@@ -696,7 +711,7 @@ VISRTX_DEVICE float latticeRayMarchVolume(ScreenSample &ss,
     if (finished())
       break;
 
-    if (medium.emptyCell(trav.cellIndex)) {
+    if (!emitting && medium.emptyCell(trav.cellIndex)) {
       trav.next();
       continue;
     }
@@ -714,7 +729,8 @@ VISRTX_DEVICE float latticeRayMarchVolume(ScreenSample &ss,
       const vec3 p = objRay.org + objRay.dir * nextSampleT;
 
       const float s = sampleValue(samplerState, field, p);
-      if (!glm::isnan(s)) {
+      // Even a missing density sample can emit within the field domain.
+      if (emitting || !glm::isnan(s)) {
         typename Medium::Sample co;
         if (!medium.classify(p, s, co))
           goto finishMarch;
@@ -726,6 +742,16 @@ VISRTX_DEVICE float latticeRayMarchVolume(ScreenSample &ss,
         const float T =
             march.transmittance ? *march.transmittance : 1.f - opacity;
         if constexpr (Medium::event == VolumeEvent::Scatter) {
+          if (emitting) {
+            // Below one float epsilon of optical depth the vacuum limit is
+            // accurate even if sigma_t * dt flushes to zero.
+            const float integral =
+                stepTau < std::numeric_limits<float>::epsilon()
+                ? dt
+                : stepAlpha / co.extinction;
+            *march.emission += vec3((double(T) * integral)
+                * glm::dvec3(volume.data.principled.emission));
+          }
           if (scatter && stepAlpha > 0.f) {
             // Adjacent bins share the same floating-point endpoint. Gaps
             // skipped by the DDA carry no mass. Freeze the guide at the
@@ -839,14 +865,26 @@ VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
     const VolumeHit &hit,
     State &state,
     const SpatialFieldGPUData &field,
-    vec3 &albedo,
-    bool &didScatter,
+    VolumeSegmentSample &segment,
     vec3 *normal)
 {
-  return withMedium<State>(hit.localRay, *hit.volume, field, [&](auto &medium) {
-    return woodcockSampleDistance(
-        ss, hit, state, field, albedo, didScatter, normal, medium);
-  });
+  const bool emitting = hasPrincipledEmission(*hit.volume);
+  float flightLength;
+  const float depth =
+      withMedium<State>(hit.localRay, *hit.volume, field, [&](auto &medium) {
+        return woodcockSampleDistance(ss,
+            hit,
+            state,
+            field,
+            segment.albedo,
+            segment.didScatter,
+            normal,
+            medium,
+            emitting ? &flightLength : nullptr);
+      });
+  if (emitting)
+    segment.emission = hit.volume->data.principled.emission * flightLength;
+  return depth;
 }
 template <typename State>
 VISRTX_DEVICE void woodcockRatioTrackTransmittance(ScreenSample &ss,
