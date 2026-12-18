@@ -40,6 +40,40 @@ VISRTX_DEVICE Ray cameraCreateRay(const CameraGPUData &c, vec2 screen, vec2 r)
 {
   Ray ray;
 
+  // KHR_CAMERA_STEREO: side-by-side/top-bottom render each eye into its own
+  // half of 'screen' (the full-frame normalized pixel position); left/right
+  // render the whole frame from a single eye. 'eyeSign' selects which eye's
+  // lateral offset (c.eyeOffset, towards the right eye) applies below.
+  float eyeSign = 0.f;
+  switch (c.stereoMode) {
+  case StereoMode::LEFT:
+    eyeSign = -1.f;
+    break;
+  case StereoMode::RIGHT:
+    eyeSign = 1.f;
+    break;
+  case StereoMode::SIDE_BY_SIDE:
+    if (screen.x < 0.5f) {
+      eyeSign = -1.f;
+      screen.x *= 2.f;
+    } else {
+      eyeSign = 1.f;
+      screen.x = (screen.x - 0.5f) * 2.f;
+    }
+    break;
+  case StereoMode::TOP_BOTTOM:
+    if (screen.y < 0.5f) {
+      eyeSign = -1.f;
+      screen.y *= 2.f;
+    } else {
+      eyeSign = 1.f;
+      screen.y = (screen.y - 0.5f) * 2.f;
+    }
+    break;
+  default:
+    break;
+  }
+
   screen.x = glm::mix(c.region[0], c.region[2], screen.x);
   screen.y = glm::mix(c.region[1], c.region[3], screen.y);
 
@@ -68,6 +102,9 @@ VISRTX_DEVICE Ray cameraCreateRay(const CameraGPUData &c, vec2 screen, vec2 r)
   default:
     break;
   }
+
+  if (eyeSign != 0.f)
+    ray.org += eyeSign * c.eyeOffset;
 
   // Bound the ray by the near/far clip planes. The ray's t.upper is then the
   // pixel's Far Limit: the distance along this ray to the far plane.

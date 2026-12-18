@@ -63,6 +63,8 @@ struct Camera : public Object
   std::optional<float> m_aspect;
   float m_near{0.f};
   float m_far{std::numeric_limits<float>::max()};
+  StereoMode m_stereoMode{StereoMode::NONE};
+  float m_interpupillaryDistance{0.0635f};
 };
 
 } // namespace visrtx

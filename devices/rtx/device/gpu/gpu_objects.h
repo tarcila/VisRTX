@@ -77,6 +77,18 @@ enum class CameraType
   UNKNOWN
 };
 
+// KHR_CAMERA_STEREO 'stereoMode': which eye(s) a pixel's ray is generated
+// for. SIDE_BY_SIDE/TOP_BOTTOM split the frame in half along x/y, each half
+// rendering one eye; LEFT/RIGHT render the whole frame from a single eye.
+enum class StereoMode
+{
+  NONE,
+  LEFT,
+  RIGHT,
+  SIDE_BY_SIDE,
+  TOP_BOTTOM
+};
+
 struct PerspectiveCameraGPUData
 {
   vec3 dir_du;
@@ -116,6 +128,10 @@ struct CameraGPUData
   // far clipping, and every Miss reports FLT_MAX as its depth (ADR 0011).
   float nearPlane;
   float farPlane;
+  StereoMode stereoMode;
+  // Right-eye offset from 'pos' (normalize(cross(dir, up)) * half the
+  // interpupillary distance); the left eye uses its negation.
+  vec3 eyeOffset;
   union
   {
     PerspectiveCameraGPUData perspective;

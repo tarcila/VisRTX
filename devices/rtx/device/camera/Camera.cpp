@@ -58,6 +58,25 @@ void Camera::commitParameters()
   float aspect = 1.f;
   if (getParam("aspect", ANARI_FLOAT32, &aspect))
     m_aspect = aspect;
+
+  const auto stereoMode = getParamString("stereoMode", "none");
+  if (stereoMode == "none")
+    m_stereoMode = StereoMode::NONE;
+  else if (stereoMode == "left")
+    m_stereoMode = StereoMode::LEFT;
+  else if (stereoMode == "right")
+    m_stereoMode = StereoMode::RIGHT;
+  else if (stereoMode == "sideBySide")
+    m_stereoMode = StereoMode::SIDE_BY_SIDE;
+  else if (stereoMode == "topBottom")
+    m_stereoMode = StereoMode::TOP_BOTTOM;
+  else {
+    reportMessage(ANARI_SEVERITY_WARNING,
+        "invalid camera 'stereoMode' value '%s'; using 'none'",
+        stereoMode.c_str());
+    m_stereoMode = StereoMode::NONE;
+  }
+  m_interpupillaryDistance = getParam<float>("interpupillaryDistance", 0.0635f);
 }
 
 void Camera::populateFrameData(CameraGPUData &fd, uvec2 /*frameSize*/) const
@@ -86,6 +105,9 @@ void Camera::populateBaseFrameData(CameraGPUData &fd) const
   fd.up = m_up;
   fd.nearPlane = m_near;
   fd.farPlane = m_far;
+  fd.stereoMode = m_stereoMode;
+  fd.eyeOffset = normalize(cross(m_dir, m_up))
+      * (0.5f * m_interpupillaryDistance);
 }
 
 void Camera::commitClipPlanes(bool allowZeroNear)
